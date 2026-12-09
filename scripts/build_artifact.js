@@ -20,7 +20,8 @@ html = html
   .replace(/<meta charset="utf-8">\s*/i, "")
   .replace(/<meta name="viewport"[^>]*>\s*/i, "");
 
-const embed = `<script>window.DRONE_EMBED = { hd: "${b64("drone.glb")}", lite: "${b64("drone_lite.glb")}" };</script>\n`;
+const img = (f) => "data:image/webp;base64," + fs.readFileSync(path.join(web, f)).toString("base64");
+const embed = `<script>window.DRONE_EMBED = { hd: "${b64("drone.glb")}", lite: "${b64("drone_lite.glb")}" };\nwindow.DRONE_GROUND = { near: "${img("ground_near.webp")}", far: "${img("ground_far.webp")}" };</script>\n`;
 html = html.replace('<script type="module" src="./app.js"></script>', () => embed + "<script type=\"module\">\n" + app + "\n</script>");
 if (!html.includes("window.DRONE_EMBED")) throw new Error("app.js script tag not found");
 fs.writeFileSync(path.join(out, "survey-drone.html"), html);
