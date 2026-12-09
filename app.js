@@ -24,6 +24,7 @@ renderer.toneMappingExposure = 0.95;
 renderer.localClippingEnabled = true;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.autoClear = false;            // the environment and the airframe are drawn as two layers (see renderFrame)
 stage.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
@@ -57,15 +58,62 @@ const fill = new THREE.DirectionalLight(0xdfe8ff, 0.6);
 fill.position.set(-4, 2, 4);
 scene.add(fill);
 
-// ground 100 m below the drone: one wide disc shaded like arctic upland seen from above (snowfields, dark rock ridges,
-// frozen lakes in winding valleys) under scattered low cumulus that drifts and casts shadows, beneath a fixed
-// 20 m / 100 m grid. Noise octaves and grid lines both flatten out with distance instead of shimmering. It is almost white under the drone and eases out to nothing at the
-// rim. The fade runs on the viewing angle: in metres it would pile up into a thin line at the horizon, in angle it
-// reads evenly on screen
-const GROUND_Y = -100, GROUND_R = 6000, GROUND_FADE = 150;
+// The environment (ground, cloud deck, sky) lives in its own scene: it is drawn first, and in the exploded view it is
+// drawn into a small render target and blurred, so the parts stand out against it.
+const envScene = new THREE.Scene();
+
+// ground 100 m below the drone: real Sentinel-2 imagery of the Swedish mountains in late May (snowfields, dark
+// valleys, half-frozen lakes), shown as if from a few kilometres up: one scene metre stands for 20 m of terrain. A
+// sharp 41 km window sits under the drone inside the whole 110 km tile; it eases out by viewing angle to nothing
+// at the rim (in metres it would pile up into a thin line at the horizon) and takes on a little aerial haze.
+const GROUND_Y = -100, GROUND_R = 2700, GROUND_FADE = 150;
+const SAT = { tile: 10980, near0: 1550, nearSize: 4096, centre: 3598, pxPerM: 2 };   // source pixels (10 m)
+// sun of the image (22 May, mid-morning, south-south-east, 42 degrees up), used for the cloud light and shadows
+const SUN = new THREE.Vector3(0.25, 0.67, 0.70).normalize();
+const CLOUD_H = 45, CLOUD_WIND = [1.3, 0.45];
+const SAT_URLS = window.DRONE_GROUND || { near: './ground_near.webp', far: './ground_far.webp' };
+function satTexture(url) {
+  const t = new THREE.TextureLoader().load(url);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.flipY = false;
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+  return t;
+}
+// cumulus field shared by the deck and the shadows it casts: a domain-warped, eroded fbm, read as cloud thickness
+const CLOUD_GLSL = `
+  float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+  float noise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+  }
+  float fbm(vec2 p, float px) {
+    float v = 0.0, a = 0.5, sum = 0.0;
+    for (int i = 0; i < 5; i++) {
+      v += a * mix(noise(p), 0.5, smoothstep(0.25, 0.7, px));
+      sum += a;
+      p = mat2(1.6, 1.2, -1.2, 1.6) * p + 17.0;
+      px *= 2.0;
+      a *= 0.5;
+    }
+    return v / sum;
+  }
+  float cloud(vec2 p, float px) {
+    vec2 q = p / 55.0;
+    q += 0.55 * vec2(noise(q * 0.45 + 1.7), noise(q * 0.45 + 9.2));
+    float cover = smoothstep(0.4, 0.8, noise(p / 520.0 + 3.0));        // fields of cumulus with clear gaps
+    float d = fbm(q, px / 55.0) - (0.73 - 0.13 * cover);
+    d -= 0.07 * (1.0 - abs(2.0 * noise(q * 6.0 + 4.0) - 1.0));          // cauliflower edges
+    return clamp(d * 5.0, 0.0, 1.0);
+  }`;
 const ground = new THREE.Mesh(new THREE.PlaneGeometry(GROUND_R * 2, GROUND_R * 2), new THREE.ShaderMaterial({
   transparent: true, depthWrite: false,
-  uniforms: { uTime: { value: 0 }, uColor: { value: new THREE.Color() }, uLine: { value: new THREE.Color() }, uOpacity: { value: 1 }, uFade: { value: new THREE.Vector2(Math.atan(-GROUND_Y / GROUND_FADE), Math.atan(-GROUND_Y / GROUND_R)) }, uHeight: { value: -GROUND_Y } },
+  uniforms: {
+    uTime: { value: 0 }, uColor: { value: new THREE.Color() }, uHaze: { value: new THREE.Color() }, uOpacity: { value: 1 },
+    uFade: { value: new THREE.Vector2(Math.atan(-GROUND_Y / GROUND_FADE), Math.atan(-GROUND_Y / GROUND_R)) }, uHeight: { value: -GROUND_Y },
+    uNear: { value: satTexture(SAT_URLS.near) }, uFar: { value: satTexture(SAT_URLS.far) },
+  },
   vertexShader: `
     varying vec2 vP;
     void main() {
@@ -74,107 +122,82 @@ const ground = new THREE.Mesh(new THREE.PlaneGeometry(GROUND_R * 2, GROUND_R * 2
       gl_Position = projectionMatrix * viewMatrix * w;
     }`,
   fragmentShader: `
-    uniform vec3 uColor, uLine;
+    uniform sampler2D uNear, uFar;
+    uniform vec3 uColor, uHaze;
     uniform float uTime, uOpacity, uHeight;
     uniform vec2 uFade;
     varying vec2 vP;
-    float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-    float noise(vec2 p) {
-      vec2 i = floor(p), f = fract(p);
-      f = f * f * (3.0 - 2.0 * f);
-      return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
-    }
-    float gridLine(float cell) {
-      vec2 q = vP / cell, w = fwidth(q);
-      vec2 g = abs(fract(q - 0.5) - 0.5) / max(w, vec2(1e-4));
-      return (1.0 - min(min(g.x, g.y), 1.0)) * (1.0 - smoothstep(0.12, 0.45, max(w.x, w.y)));
-    }
-    float clouds(vec2 p, float px) {
-      float v = 0.0, a = 0.5, sum = 0.0;
-      for (int i = 0; i < 6; i++) {
-        v += a * mix(noise(p), 0.5, smoothstep(0.2, 0.6, px));    // an octave finer than a pixel settles to its mean
-        sum += a;
-        p = mat2(1.6, 1.2, -1.2, 1.6) * p + 17.0;
-        px *= 2.0;
-        a *= 0.5;
-      }
-      return v / sum;
-    }
-    // terrain height (0..1): broad warped uplands and winding valleys, with ridged crests and gullies added mostly on
-    // the high ground so the valley floors stay smooth
-    float height(vec2 p, float px) {
-      vec2 b = p * 0.22;
-      b += 0.9 * vec2(noise(b * 0.6 + 3.0), noise(b * 0.6 + 8.0));
-      float base = 0.55 * noise(b) + 0.3 * noise(b * 2.1 + 5.0) + 0.15 * noise(b * 4.3 + 9.0);
-      p += 0.6 * vec2(noise(p * 0.5 + 3.0), noise(p * 0.5 + 8.0));
-      float v = 0.0, a = 0.5, sum = 0.0;
-      for (int i = 0; i < 6; i++) {
-        float n = noise(p);
-        n = i < 2 ? n : 1.0 - abs(2.0 * n - 1.0);                      // ridged fine octaves: crests and gullies
-        v += a * mix(n, 0.5, smoothstep(0.2, 0.6, px));
-        sum += a;
-        p = mat2(1.6, 1.2, -1.2, 1.6) * p + 17.0;
-        px *= 2.0;
-        a *= 0.5;
-      }
-      return 0.75 * base + 0.25 * (v / sum) * mix(0.3, 1.0, smoothstep(0.38, 0.62, base));
-    }
-    float cumulus(vec2 p, float px) {
-      vec2 c = p / 30.0;
-      float cover = smoothstep(0.4, 0.8, noise(p / 220.0 + 4.0));    // clouds come in fields, with clear gaps
-      return smoothstep(0.6 - 0.07 * cover, 0.7 - 0.06 * cover, clouds(c, px / 30.0)) * cover;
-    }
+    ${CLOUD_GLSL}
     void main() {
-      const vec2 SUN = vec2(0.8, 0.6);                                    // light from the side, low, like the photo
-      vec2 tp = vP / 110.0 + vec2(3.7, -2.2);
-      vec2 w = fwidth(tp);
-      float px = max(w.x, w.y), e = max(px, 0.01);
-      float h = height(tp, px);
-      vec2 grad = 4.0 * vec2(height(tp + vec2(e, 0.0), px) - h, height(tp + vec2(0.0, e), px) - h) / e;
-      float slope = length(grad);
-      float lit = clamp(0.72 + 0.45 * dot(grad, SUN), 0.22, 1.1);
-
-      // snow lies on the gentle ground, rock shows on the steep ridges, in streaks
-      float streak = noise(vP / vec2(1.5, 7.0) + 2.0);
-      float rock = smoothstep(0.55, 1.1, slope + 0.4 * (streak - 0.5)) * (1.0 - smoothstep(0.2, 0.6, px * 25.0) * 0.4);
-      vec3 snow = vec3(0.92, 0.94, 0.97) * lit;
-      vec3 stone = mix(vec3(0.05, 0.06, 0.08), vec3(0.2, 0.23, 0.27), streak) * mix(0.7, 1.0, lit);
-      vec3 col = mix(snow, stone, rock);
-      // frozen lakes in the low ground: flat, smooth, bright, with a soft grey shore
-      float lake = smoothstep(0.29, 0.283, h);
-      float shore = smoothstep(0.305, 0.29, h) - lake;
-      col = mix(col, vec3(0.1, 0.12, 0.15), shore * 0.7);
-      col = mix(col, vec3(0.95, 0.97, 1.0) - 0.05 * noise(vP / vec2(10.0, 2.5)), lake);
-
-      // low cumulus drifting over it, lit on the sun side, grey beneath, casting shadows offset away from the sun
-      vec2 cp = vP + vec2(1.6, 0.6) * uTime;
-      float cpx = max(fwidth(cp).x, fwidth(cp).y);
-      float cl = cumulus(cp, cpx);
-      float shadow = cumulus(cp - SUN * 10.0, cpx);
-      col *= 1.0 - 0.45 * shadow * (1.0 - cl);
-      float toward = cumulus(cp + SUN * 2.5, cpx);
-      vec3 cloud = mix(vec3(0.3, 0.34, 0.4), vec3(1.0), clamp(0.45 + 2.5 * (cl - toward) + 0.4 * cl, 0.0, 1.0));
-      col = mix(col, cloud, smoothstep(0.0, 0.55, cl));
-
-      float angle = atan(uHeight, length(vP));
-      float lines = max(gridLine(20.0) * 0.45, gridLine(100.0)) * 0.6;
-      gl_FragColor = vec4(mix(col * uColor, uLine, lines), smoothstep(uFade.y, uFade.x, angle) * uOpacity);
-      #include <colorspace_fragment>
+      vec2 src = ${SAT.centre.toFixed(1)} + vP * ${SAT.pxPerM.toFixed(1)};
+      vec2 uvN = (src - ${SAT.near0.toFixed(1)}) / ${SAT.nearSize.toFixed(1)}, uvF = src / ${SAT.tile.toFixed(1)};
+      vec2 eN = min(uvN, 1.0 - uvN), eF = min(uvF, 1.0 - uvF);
+      vec3 col = mix(texture2D(uFar, uvF).rgb, texture2D(uNear, clamp(uvN, 0.0, 1.0)).rgb, smoothstep(0.0, 0.05, min(eN.x, eN.y)));
+      // shadows of the cumulus deck, cast along the sun from ${CLOUD_H} m up
+      vec2 cp = vP + ${(SUN.x / SUN.y * CLOUD_H).toFixed(2)} * vec2(1.0, 0.0) + vec2(0.0, ${(SUN.z / SUN.y * CLOUD_H).toFixed(2)}) - vec2(${CLOUD_WIND[0].toFixed(2)}, ${CLOUD_WIND[1].toFixed(2)}) * uTime;
+      float px = max(fwidth(cp).x, fwidth(cp).y);
+      col *= 1.0 - 0.6 * smoothstep(0.0, 0.5, cloud(cp, px));
+      float dist = length(vP);
+      col = mix(col * uColor, uHaze, 0.55 * (1.0 - exp(-dist / 1400.0)));
+      float angle = atan(uHeight, dist);
+      gl_FragColor = vec4(col, smoothstep(uFade.y, uFade.x, angle) * smoothstep(0.0, 0.02, min(eF.x, eF.y)) * uOpacity);
+      gl_FragColor = sRGBTransferOETF(gl_FragColor);   // display values in both the canvas and the blur target
     }`,
 }));
 ground.rotation.x = -Math.PI / 2;
 ground.position.y = GROUND_Y;
 ground.renderOrder = -2;
-scene.add(ground);
+envScene.add(ground);
 
-// cloud banks at flight level that stream past (and through) the drone, nose to tail: soft camera-facing wisps in
+// the cumulus deck itself, 45 m above the ground (so it shifts against the terrain as the view turns): a
+// height field of cloud thickness lit as domed tops, bright on the sun side, blue-grey in shade, with thin
+// translucent edges that glow when the sun is behind them
+const cloudDeck = new THREE.Mesh(new THREE.PlaneGeometry(GROUND_R * 2, GROUND_R * 2), new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false,
+  uniforms: {
+    uTime: { value: 0 }, uColor: { value: new THREE.Color() }, uHaze: { value: new THREE.Color() }, uOpacity: { value: 1 },
+    uFade: { value: ground.material.uniforms.uFade.value }, uHeight: { value: -GROUND_Y - CLOUD_H },
+  },
+  vertexShader: ground.material.vertexShader,
+  fragmentShader: `
+    uniform vec3 uColor, uHaze;
+    uniform float uTime, uOpacity, uHeight;
+    uniform vec2 uFade;
+    varying vec2 vP;
+    ${CLOUD_GLSL}
+    void main() {
+      const vec3 SUN = vec3(${SUN.x.toFixed(3)}, ${SUN.y.toFixed(3)}, ${SUN.z.toFixed(3)});
+      vec2 p = vP - vec2(${CLOUD_WIND[0].toFixed(2)}, ${CLOUD_WIND[1].toFixed(2)}) * uTime;
+      float px = max(fwidth(p).x, fwidth(p).y);
+      float h = cloud(p, px);
+      if (h < 0.003) discard;
+      float e = max(1.6, px);
+      vec2 g = vec2(cloud(p + vec2(e, 0.0), px) - h, cloud(p + vec2(0.0, e), px) - h) / e;
+      vec3 n = normalize(vec3(-g.x * 14.0, 1.0, -g.y * 14.0));
+      float toSun = cloud(p + SUN.xz * 6.0, px);                         // thicker cloud toward the sun shades this side
+      float lit = clamp(dot(n, SUN) * 0.9 + 0.25 - 0.9 * max(toSun - h, 0.0), 0.0, 1.0);
+      vec3 col = mix(vec3(0.50, 0.56, 0.66), vec3(1.0, 0.99, 0.97), lit);
+      col += vec3(0.25, 0.24, 0.22) * (1.0 - smoothstep(0.05, 0.4, h)) * smoothstep(0.0, 0.5, h - toSun + 0.3);
+      float dist = length(vP);
+      col = mix(col * uColor, uHaze, 0.45 * (1.0 - exp(-dist / 1400.0)));
+      float angle = atan(uHeight, dist);
+      gl_FragColor = vec4(col, smoothstep(0.0, 0.32, h) * smoothstep(uFade.y, uFade.x, angle) * uOpacity);
+      gl_FragColor = sRGBTransferOETF(gl_FragColor);
+    }`,
+}));
+cloudDeck.rotation.x = -Math.PI / 2;
+cloudDeck.position.y = GROUND_Y + CLOUD_H;
+cloudDeck.renderOrder = -1;
+envScene.add(cloudDeck);
+
+// cloud banks at flight level that stream past the drone, nose to tail, keeping clear of it: soft camera-facing wisps in
 // clumps, on a loop that fades them in far ahead and out far behind. Drawn after the airframe so it sits inside them.
 const CLOUD_SPAN = 34, CLOUD_SPEED = 4.5;   // loop half-length (m) and slow-motion air speed (m/s)
 const cloudBanks = (() => {
   let seed = 7;
   const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
-  // bank centres: some straight through the airframe, others off to the sides, above and below
-  const banks = [[0, 0.05, 0.2], [0, -0.9, -4.5], [0, 1.1, 3.6], [0, 0.0, -1.1], [0, -1.6, 6.5], [0, 0.6, 1.4], [0, 2.2, -7.5], [0, -0.4, 0.9]];
+  // bank centres: off to the sides, above and below, never through the airframe
+  const banks = [[0, -1.5, 6.5], [0, 1.8, -6.5], [0, -3.4, 0.8], [0, 2.9, 4.4], [0, -1.6, 9.5], [0, 0.9, -10], [0, 3.8, -2.2], [0, -2.6, -5.4]];
   const off = [], shape = [];
   banks.forEach((b, i) => {
     const x0 = -CLOUD_SPAN + (i + 0.5) * (2 * CLOUD_SPAN / banks.length);
@@ -209,7 +232,8 @@ const cloudBanks = (() => {
         vSeed = aShape.z;
         // in at the far end of the loop, out at the near end; thinned right at the camera so it never whites out
         vFade = aShape.w * smoothstep(${CLOUD_SPAN.toFixed(1)}, ${(CLOUD_SPAN * 0.6).toFixed(1)}, abs(c.x))
-          * smoothstep(0.35, 1.8, -mv.z);
+          * smoothstep(0.35, 1.8, -mv.z)
+          * smoothstep(4.0, 6.5, length(c));                                // nothing within a few metres of the drone
       }`,
     fragmentShader: `
       uniform float uTime, uAlpha, uDensity;
@@ -300,12 +324,13 @@ const aurora = new THREE.Mesh(new THREE.SphereGeometry(SKY_R * 1.05, 48, 24, 0, 
     }
     vec3 curtain(vec2 c, float alt, float s) {
       float t = uTime;
-      float base = 0.018 + 0.05 * noise(c * 1.4 + s + t * 0.012) + 0.014 * noise(c * 6.0 + s * 3.0 - t * 0.03);
+      float base = 0.018 + 0.11 * noise(c * 1.1 + s + t * 0.012) + 0.016 * noise(c * 6.0 + s * 3.0 - t * 0.03);
       float h = alt - base;
       float reach = 0.16 + 0.3 * noise(c * 2.2 + s + 9.0);
       float body = smoothstep(-0.008, 0.012, h) * exp(-max(h, 0.0) / reach * 2.4);
       float rays = 0.4 + 0.9 * pow(noise(c * 42.0 + vec2(s, t * 0.05)), 2.0) + 0.35 * noise(c * 15.0 - vec2(t * 0.03, s));
-      float region = smoothstep(0.3, 0.68, noise(c * 1.2 + s * 1.7 + t * 0.008));
+      // separate arcs with wide dark gaps between them, so the curtains never close into a ring
+      float region = smoothstep(0.5, 0.7, noise(c * 1.2 + s * 1.7 + t * 0.008)) * smoothstep(0.45, 0.6, noise(c * 2.7 + s * 4.1));
       vec3 col = mix(vec3(0.10, 1.0, 0.48), vec3(0.08, 0.72, 0.78), smoothstep(0.02, 0.14, h));
       col = mix(col, vec3(0.58, 0.20, 0.92), smoothstep(0.1, 0.34, h));
       return col * body * rays * region;
@@ -335,7 +360,66 @@ const aurora = new THREE.Mesh(new THREE.SphereGeometry(SKY_R * 1.05, 48, 24, 0, 
 aurora.renderOrder = -3;
 aurora.frustumCulled = false;
 sky.add(aurora);
-scene.add(sky);
+envScene.add(sky);
+
+// The environment goes through a half-size target and a few separable gaussian passes; the result (display values,
+// premultiplied) is laid down before the airframe. Strength follows the explode amount.
+const blur = (() => {
+  const mk = () => new THREE.WebGLRenderTarget(2, 2, { depthBuffer: false });
+  const a = mk(), b = mk();
+  const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const tri = new THREE.BufferGeometry();
+  tri.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
+  const vs = 'varying vec2 vUv; void main() { vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0, 1.0); }';
+  const pass = new THREE.Mesh(tri, new THREE.ShaderMaterial({
+    depthTest: false, depthWrite: false,
+    uniforms: { uTex: { value: null }, uStep: { value: new THREE.Vector2() } },
+    vertexShader: vs,
+    fragmentShader: `
+      uniform sampler2D uTex;
+      uniform vec2 uStep;
+      varying vec2 vUv;
+      void main() {
+        vec4 c = texture2D(uTex, vUv) * 0.2270270;
+        c += (texture2D(uTex, vUv + uStep * 1.3846154) + texture2D(uTex, vUv - uStep * 1.3846154)) * 0.3162162;
+        c += (texture2D(uTex, vUv + uStep * 3.2307692) + texture2D(uTex, vUv - uStep * 3.2307692)) * 0.0702703;
+        gl_FragColor = c;
+      }`,
+  }));
+  const show = new THREE.Mesh(tri, new THREE.ShaderMaterial({
+    depthTest: false, depthWrite: false, transparent: true, premultipliedAlpha: true,
+    uniforms: { uTex: { value: a.texture } },
+    vertexShader: vs,
+    fragmentShader: 'uniform sampler2D uTex; varying vec2 vUv; void main() { gl_FragColor = texture2D(uTex, vUv); }',
+  }));
+  pass.frustumCulled = show.frustumCulled = false;
+  const one = new THREE.Scene(), two = new THREE.Scene();
+  one.add(pass); two.add(show);
+  return {
+    amount: 0,
+    render() {
+      const r = renderer.getDrawingBufferSize(new THREE.Vector2()).multiplyScalar(0.5).floor();
+      if (a.width !== r.x || a.height !== r.y) { a.setSize(r.x, r.y); b.setSize(r.x, r.y); }
+      const keep = renderer.getClearAlpha();
+      renderer.setClearAlpha(0);
+      renderer.setRenderTarget(a);
+      renderer.clear();
+      renderer.render(envScene, camera);
+      const k = this.amount * 3.2;
+      for (let i = 0; i < 3; i++) {
+        for (const [src, dst, x, y] of [[a, b, 1, 0], [b, a, 0, 1]]) {
+          pass.material.uniforms.uTex.value = src.texture;
+          pass.material.uniforms.uStep.value.set(x * k * (i + 1) / src.width, y * k * (i + 1) / src.height);
+          renderer.setRenderTarget(dst);
+          renderer.render(one, cam);
+        }
+      }
+      renderer.setRenderTarget(null);
+      renderer.setClearAlpha(keep);
+      renderer.render(two, cam);
+    },
+  };
+})();
 
 // ------------------------------------------------------------------ state
 const S = {
@@ -410,6 +494,7 @@ function onLoad(gltf) {
   parts.forEach((p, i) => { p.index = i; p.delay = (i / parts.length) * 0.45; });
   bounds = new THREE.Box3().setFromObject(root);
   buildCaps();
+  splitShell();
   buildPartList();
   buildLabels();
   layoutRing();
@@ -447,20 +532,107 @@ function ownMeshes(o) {
   return o.children.filter((c) => c.isMesh && !(c.userData && c.userData.label));
 }
 
-const PAINT = /^D_(skin|blue)/, PAINT_COLOR = 0.45, PAINT_SHEEN = 0.2;
+// ------------------------------------------------------------------ materials
+// Every palette colour from the Blender build becomes a near-black physical material: what tells them apart is how
+// they take light (clear-coated carbon weave, brushed anodised metal, satin plastics, rubber, glass and coated
+// lenses that refract). A little object-space noise varies roughness and tone so no surface reads as flat CG.
+// kind: 0 plain, 1 carbon twill, 2 brushed metal, 3 fine grain (paint / plastic), 4 fabric
+const MAT_SPECS = {
+  skin:   { c: [0.010, 0.011, 0.012], m: 0.0, r: 0.5, cc: 0.85, ccr: 0.18, kind: 1, amp: 0.25 },
+  blue:   { c: [0.010, 0.011, 0.013], m: 0.0, r: 0.5, cc: 0.85, ccr: 0.18, kind: 1, amp: 0.25 },
+  carbon: { c: [0.012, 0.012, 0.013], m: 0.0, r: 0.38, cc: 1.0, ccr: 0.08, kind: 1, amp: 0.35 },
+  white:  { c: [0.030, 0.031, 0.033], m: 0.0, r: 0.42, cc: 0.4, ccr: 0.3, kind: 3, amp: 0.2 },
+  grey:   { c: [0.022, 0.023, 0.025], m: 0.3, r: 0.45, kind: 3, amp: 0.25 },
+  dark:   { c: [0.012, 0.012, 0.013], m: 0.1, r: 0.5, kind: 3, amp: 0.25 },
+  alu:    { c: [0.055, 0.057, 0.062], m: 1.0, r: 0.32, kind: 2, amp: 0.45 },
+  silver: { c: [0.060, 0.062, 0.066], m: 1.0, r: 0.26, kind: 2, amp: 0.4 },
+  gold:   { c: [0.110, 0.075, 0.030], m: 1.0, r: 0.3, kind: 3, amp: 0.2 },
+  copper: { c: [0.095, 0.045, 0.025], m: 1.0, r: 0.34, kind: 2, amp: 0.3 },
+  pcb:    { c: [0.008, 0.022, 0.012], m: 0.0, r: 0.4, cc: 0.6, ccr: 0.2, kind: 3, amp: 0.2 },
+  chip:   { c: [0.008, 0.008, 0.009], m: 0.0, r: 0.34, kind: 3, amp: 0.15 },
+  red:    { c: [0.045, 0.006, 0.005], m: 0.0, r: 0.45, cc: 0.3, ccr: 0.3, kind: 3, amp: 0.2 },
+  orange: { c: [0.045, 0.016, 0.004], m: 0.0, r: 0.45, cc: 0.3, ccr: 0.3, kind: 3, amp: 0.2 },
+  yellow: { c: [0.045, 0.032, 0.004], m: 0.0, r: 0.45, cc: 0.3, ccr: 0.3, kind: 3, amp: 0.2 },
+  green:  { c: [0.004, 0.035, 0.010], m: 0.0, r: 0.4, cc: 0.3, ccr: 0.3, kind: 3, amp: 0.2 },
+  wblue:  { c: [0.004, 0.012, 0.045], m: 0.0, r: 0.45, cc: 0.3, ccr: 0.3, kind: 3, amp: 0.2 },
+  cell:   { c: [0.006, 0.012, 0.035], m: 0.0, r: 0.3, cc: 0.7, ccr: 0.12, kind: 3, amp: 0.15 },
+  beige:  { c: [0.040, 0.037, 0.031], m: 0.0, r: 0.85, sheen: 0.6, kind: 4, amp: 0.3 },
+  foam:   { c: [0.016, 0.017, 0.019], m: 0.0, r: 0.95, kind: 4, amp: 0.35 },
+  rubber: { c: [0.008, 0.008, 0.008], m: 0.0, r: 0.82, kind: 3, amp: 0.3 },
+  glass:  { c: [0.55, 0.62, 0.64], m: 0.0, r: 0.04, transmission: 1, ior: 1.5, thickness: 0.006, att: [0.06, 0.09, 0.1], kind: 0, amp: 0.1 },
+  lens:   { c: [0.5, 0.48, 0.58], m: 0.0, r: 0.03, transmission: 1, ior: 1.62, thickness: 0.02, att: [0.05, 0.03, 0.09], irid: 1, kind: 0, amp: 0.05 },
+};
+const MAT_NOISE = `
+  varying vec3 vObjP, vObjN;
+  float mhash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+  float mnoise(vec3 x) {
+    vec3 i = floor(x), f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(mhash(i), mhash(i + vec3(1, 0, 0)), f.x), mix(mhash(i + vec3(0, 1, 0)), mhash(i + vec3(1, 1, 0)), f.x), f.y),
+               mix(mix(mhash(i + vec3(0, 0, 1)), mhash(i + vec3(1, 0, 1)), f.x), mix(mhash(i + vec3(0, 1, 1)), mhash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+  }
+  // 2/2 twill: tows 6 mm wide; each cell's fibres run along u or v, with a soft crown across the tow
+  float twill(vec2 q) {
+    vec2 c = floor(q / 0.006), l = fract(q / 0.006);
+    bool alongU = mod(c.x + c.y, 4.0) < 2.0;
+    float across = alongU ? l.y : l.x;
+    return (alongU ? 1.0 : 0.62) * (0.75 + 0.25 * sin(3.14159 * across));
+  }
+  float surfaceVar(int kind) {
+    vec3 n = abs(normalize(vObjN)), p = vObjP;
+    float w = fwidth(length(p)) * 400.0;                       // fade fine patterns out before they alias
+    float v = 0.6 * mnoise(p * 9.0) + 0.4 * mnoise(p * 41.0);   // blotches and fine grain everywhere
+    if (kind == 1) {
+      vec2 q = n.x > n.y && n.x > n.z ? p.yz : (n.y > n.z ? p.xz : p.xy);
+      v = mix(twill(q), v, smoothstep(0.6, 1.5, w)) * 0.7 + 0.3 * v;
+    } else if (kind == 2) {
+      v = mix(mnoise(vec3(p.x * 1800.0, p.y * 14.0, p.z * 14.0)), v, smoothstep(0.6, 1.5, w)) * 0.6 + 0.4 * v;
+    } else if (kind == 4) {
+      v = mix(mnoise(p * 900.0), v, smoothstep(0.6, 1.5, w)) * 0.5 + 0.5 * v;
+    }
+    return v;
+  }`;
+const _matCache = {};
+function makeMaterial(src) {
+  const key = (src.name.match(/^D_([a-z]+)/) || [])[1];
+  const spec = MAT_SPECS[key];
+  if (!spec) return src.clone();
+  const m = new THREE.MeshPhysicalMaterial({
+    name: src.name, color: new THREE.Color(...spec.c), metalness: spec.m, roughness: spec.r,
+    clearcoat: spec.cc || 0, clearcoatRoughness: spec.ccr || 0,
+    sheen: spec.sheen || 0, sheenRoughness: 0.8, sheenColor: new THREE.Color(0.25, 0.25, 0.27),
+    transmission: spec.transmission || 0, ior: spec.ior || 1.5, thickness: spec.thickness || 0,
+    attenuationColor: spec.att ? new THREE.Color(...spec.att) : new THREE.Color(1, 1, 1), attenuationDistance: spec.att ? 0.02 : Infinity,
+    iridescence: spec.irid || 0, iridescenceIOR: 1.8, iridescenceThicknessRange: [250, 420],
+    envMap: scene.environment, envMapIntensity: spec.m > 0.5 ? 1.0 : 0.55,
+    side: src.side,
+  });
+  m.userData.hue = src.color.clone();
+  m.userData.src = src;
+  m.customProgramCacheKey = () => 'drone-' + spec.kind;
+  m.onBeforeCompile = (sh) => {
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vObjP, vObjN;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvObjP = position; vObjN = normal;');
+    sh.uniforms.uAmp = { value: spec.amp };
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nuniform float uAmp;\n' + MAT_NOISE)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+        float sv = surfaceVar(${spec.kind});
+        roughnessFactor = clamp(roughnessFactor * (1.0 + uAmp * (sv - 0.5) * 1.6), 0.02, 1.0);`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        diffuseColor.rgb *= 1.0 + uAmp * (surfaceVar(${spec.kind}) - 0.5) * 1.2;`);
+  };
+  return m;
+}
+
 function collectPart(o) {
   const u = o.userData;
   const meshes = ownMeshes(o);
   let best = null, bestN = -1, tris = 0;
   const mats = [];
   for (const m of meshes) {
-    m.material = m.material.clone();
-    if (PAINT.test(m.material.name)) {
-      // the paint is almost black already: what greys it is the room reflection, so that is turned down with the colour
-      m.material.color.multiplyScalar(PAINT_COLOR);
-      m.material.envMap = scene.environment;
-      m.material.envMapIntensity = PAINT_SHEEN;
-    }
+    m.material = makeMaterial(m.material);
     m.material.userData.base = { color: m.material.color.clone(), metalness: m.material.metalness, roughness: m.material.roughness };
     m.castShadow = true;
     m.receiveShadow = !!u.skin;   // interior stays lit like a cutaway illustration
@@ -477,6 +649,7 @@ function collectPart(o) {
     skin: !!u.skin, closed: u.closed !== false, tris: u.tris || tris, meshes, mats,
     base: o.position.clone(), explode: new THREE.Vector3(e[0], e[2], -e[1]),
     color: best ? best.material.color.clone() : new THREE.Color(0x888888),
+    hue: best && best.material.userData.hue ? best.material.userData.hue.clone() : new THREE.Color(0x888888),
     opacity: 1, centerLocal: new THREE.Vector3(), size: 0.1,
   };
   for (const m of meshes) m.userData.part = p;
@@ -525,7 +698,7 @@ function buildCaps() {
         p.stencil.push(s);
       }
     }
-    const col = p.color.clone();
+    const col = p.hue.clone().multiplyScalar(0.3).addScalar(0.03);
     const capMat = new THREE.MeshStandardMaterial({
       color: col, metalness: 0.05, roughness: 0.8, side: THREE.DoubleSide,
       emissive: col.clone().multiplyScalar(0.18),
@@ -563,8 +736,9 @@ function setSection(axis) {
   S.section = axis;
   const on = axis !== 'off';
   for (const p of parts) for (const m of p.mats) {
-    m.clippingPlanes = on ? [clipPlane] : [];
-    m.side = on && !p.closed ? THREE.DoubleSide : THREE.FrontSide;
+    const half = m.userData.halfPlane;
+    m.clippingPlanes = [...(half ? [half] : []), ...(on ? [clipPlane] : [])];
+    m.side = half || (on && !p.closed) ? THREE.DoubleSide : THREE.FrontSide;
     m.needsUpdate = true;
   }
   document.querySelectorAll('#secSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === axis));
@@ -673,15 +847,52 @@ function deflection(p, t) {
   return 0;
 }
 
+// position along a waypoint route at fraction k of its length
+function along(route, k, out) {
+  out.set(0, 0, 0);
+  let total = 0;
+  for (let i = 1; i < route.length; i++) total += route[i].distanceTo(route[i - 1]);
+  let d = k * total;
+  for (let i = 1; i < route.length; i++) {
+    const L = route[i].distanceTo(route[i - 1]);
+    if (d <= L || i === route.length - 1) return out.lerpVectors(route[i - 1], route[i], L > 0 ? Math.min(1, d / L) : 1);
+    d -= L;
+  }
+  return out;
+}
+// collision-free exploded view, planned on the HD model by scripts/plan_explode.js (rerun it after the model changes)
+// { part: [slot, ...waypoints relative to its start] }: parts leave in waves (slots), along their route
+const EXPLODE_PLAN = {"Access_Panel_L":[0,[0,0.02,0.4]],"Access_Panel_R":[0,[0,0.02,-0.4]],"Aux_Electronics":[4,[-0.135,0.405,0]],"Battery_Management":[1,[0,0.02,0],[0,0.02,0.28],[0,0.62,0.28],[0,0.62,0]],"Battery_Pack":[4,[0.05,0.4,0]],"Belly_Battery":[1,[0,-0.3,0]],"Data_Processing_Unit":[2,[0,0,0.268],[0,0.756,0.268],[0,0.756,0]],"Datalink_Radio":[3,[0,0,0.244],[0,0.3,0.244],[0,0.3,0]],"Electric_Motor":[1,[0.28,0,0]],"ESC":[4,[0,0.26,0]],"Flight_Controller":[5,[0,0.02,0],[0,0.02,-0.256],[0,0.44,-0.256],[0,0.44,0]],"GNSS_Receiver":[5,[0,-0.02,0],[0,-0.02,0.268],[0,0.405,0.268],[0,0.405,0]],"Elevator_L":[4,[0.1,0,0]],"H_Stabilizer_L":[3,[0.1,0,0.28]],"Elevator_R":[3,[0.1,0,0]],"H_Stabilizer_R":[2,[0.1,0,-0.28]],"IMU":[4,[0,0,0.256],[-0.05,0.36,0.256],[-0.05,0.36,0]],"LiDAR_Control_Unit":[3,[-0.1,0.42,0]],"LiDAR_Sensor":[1,[0,0,0.292],[-0.1,-0.32,0.292],[-0.1,-0.32,0]],"Mapping_Camera":[0,[0,-0.42,0]],"Motor_Mount":[2,[0.12,0,0]],"Nose_Bumper":[3,[-0.3,0,0.22]],"Parachute_System":[0,[0,0.02,0],[0,0.02,0.292],[0,0.95,0.292],[0,0.95,0]],"Payload_Battery":[3,[0.1,0.62,0]],"Payload_Computer":[6,[0,0.72,0.45]],"Power_Distribution":[5,[0,0.3,0]],"Propeller":[0,[0.5,0,0]],"Remote_ID_ADSB":[3,[0.06,0.4,0]],"Satcom_Modem":[3,[-0.06,0.95,0.45]],"Storage_Array":[6,[0,0.82,0.45]],"Tail_Equipment":[4,[0,0,0.22],[0,0.3,0.22],[0.2,0.3,0.22]],"Tail_Servos":[4,[0,0.24,0]],"Comm_Antenna":[1,[0,0.24,0]],"GNSS_Antenna":[1,[0,0.16,0]],"Top_Hatch":[0,[0,0.42,0]],"Ventilation_Fan":[3,[0,0,0.22],[0,0.7,0.22]],"Ventral_Fin":[0,[0.12,-0.24,0]],"Rudder":[1,[0.1,0,0]],"Vertical_Fin":[0,[0,0.02,0],[0,0.02,0.232],[0.12,0.3,0.232],[0.12,0.3,0]],"Aileron_L":[1,[0.12,-0.05,0]],"Flap_L":[1,[0.1,-0.06,0]],"Pitot_Probe":[1,[-0.16,-0.08,0]],"Wing_Structure_L":[2,[0,-0.16,0]],"Wing_L":[0,[0,0.05,0.62]],"Aileron_R":[1,[0.12,-0.05,0]],"Flap_R":[1,[0.1,-0.06,0]],"Wing_Structure_R":[1,[0,-0.16,0]],"Wing_R":[0,[0,0.05,-0.62]],"Shell_Half_L":[2,[0,0,0.3]],"Shell_Half_R":[1,[0,0,-0.3]]};
+const PLAN = {};
+let planSlots = 1;
+function loadPlan() {
+  planSlots = 1;
+  for (const k in PLAN) delete PLAN[k];
+  for (const [name, [slot, ...pts]] of Object.entries(EXPLODE_PLAN)) {
+    PLAN[name] = { slot, route: [new THREE.Vector3(), ...pts.map((q) => new THREE.Vector3(...q))] };
+    planSlots = Math.max(planSlots, slot + 1);
+  }
+}
+const _route = new THREE.Vector3(), _offL = new THREE.Vector3(), _offR = new THREE.Vector3();
+loadPlan();
 function updateParts(dt, time) {
-  S.explode = approach(S.explode, S.explodeT, 3.2, dt);
+  // at an even pace, so the waves of parts each get their moment
+  const pace = dt / Math.max(1.6, 0.4 * planSlots);
+  S.explode += clamp(S.explodeT - S.explode, -pace, pace);
+  const tl = clamp(S.explode, 0, 1) * planSlots;
+  const wave = (pl) => easeIO(clamp(tl - pl.slot, 0, 1));
+  for (const [side, off] of [[1, _offL], [-1, _offR]]) {
+    const pl = PLAN[SHELL_HALF[side]];
+    if (pl) along(pl.route, wave(pl), off); else off.set(0, 0, side * SPLIT_OPEN * clamp(tl, 0, 1));
+  }
   S.ctrl = approach(S.ctrl, S.ctrlT, 2.5, dt);
   S.skinOp = approach(S.skinOp, skinTarget(), 5, dt);
   S.cut = approach(S.cut, S.shell === 'solid' ? 0 : 1, 3.5, dt);
   const xe = S.explode;
   for (const p of parts) {
-    const k = easeIO(clamp((xe * 1.45 - p.delay) / 1.0, 0, 1));
-    p.node.position.copy(p.base).addScaledVector(p.explode, k);
+    const pl = PLAN[p.name];
+    if (pl) p.node.position.copy(p.base).add(along(pl.route, wave(pl), _route));
+    else p.node.position.copy(p.base).addScaledVector(p.explode, easeIO(clamp((xe * 1.45 - p.delay) / 1.0, 0, 1)));
     let op = 1;
     if (p.skin) op *= S.skinOp;
     if (isPanel(p)) {
@@ -713,10 +924,59 @@ function updateParts(dt, time) {
     }
     for (const m of p.meshes) m.castShadow = op > 0.5;
   }
+  updateHalves(_offL, _offR);
   const prop = byName.Propeller;
   if (prop) {
     S.spinRate = approach(S.spinRate, S.spin ? 38 : 0, 1.6, dt);
     prop.node.rotation.x += S.spinRate * dt;
+  }
+}
+
+// ------------------------------------------------------------------ opening shell
+// For the exploded view the fuselage shell and the wing and tail root fairings open like a clam: each mesh is drawn
+// twice, clipped at the centreline, and the two halves slide apart sideways, leaving the interior free to lift out.
+const SPLIT = ['Fuselage_Shell', 'Wing_Fairings', 'Tail_Fairings', 'Airframe_Structure'];
+const SHELL_HALF = { 1: 'Shell_Half_L', '-1': 'Shell_Half_R' };
+const SPLIT_OPEN = 0.3;
+function splitShell() {
+  for (const name of SPLIT) {
+    const p = byName[name];
+    if (!p) continue;
+    for (const m of p.meshes.slice()) {
+      const twin = new THREE.Mesh(m.geometry, makeMaterial(m.material.userData.src || m.material));
+      twin.position.copy(m.position); twin.quaternion.copy(m.quaternion); twin.scale.copy(m.scale);
+      twin.castShadow = m.castShadow; twin.receiveShadow = m.receiveShadow; twin.renderOrder = m.renderOrder;
+      twin.userData.part = p;
+      (m === p.node ? p.node : m.parent).add(twin);
+      if (m === p.node) twin.position.set(0, 0, 0), twin.quaternion.identity(), twin.scale.set(1, 1, 1);
+      for (const [mesh, side] of [[m, 1], [twin, -1]]) {
+        mesh.userData.half = side;
+        mesh.userData.home = mesh.position.clone();
+        mesh.material.userData.halfPlane = new THREE.Plane(new THREE.Vector3(0, 0, side), 0);
+        mesh.material.side = THREE.DoubleSide;           // the cut edge shows the inside of the skin
+        mesh.material.clippingPlanes = [mesh.material.userData.halfPlane];
+      }
+      p.meshes.push(twin);
+      p.mats.push(twin.material);
+    }
+  }
+}
+// slide the halves apart and keep each half's clipping plane on its own cut (the centreline, z = 0, moved with it).
+// A mesh that is the part node itself moves through the node; its twin, a child of the node, is held back.
+function updateHalves(offL, offR) {
+  for (const name of SPLIT) {
+    const p = byName[name];
+    if (!p) continue;
+    const nodeHalf = p.meshes.includes(p.node) ? p.node.userData.half : 0;
+    const shift = nodeHalf > 0 ? offL : nodeHalf < 0 ? offR : null;
+    if (shift) p.node.position.add(shift);
+    for (const m of p.meshes) {
+      const side = m.userData.half;
+      if (!side) continue;
+      const off = side > 0 ? offL : offR;
+      if (m !== p.node) { m.position.copy(m.userData.home).add(off); if (shift && m.parent === p.node) m.position.sub(shift); }
+      m.material.userData.halfPlane.constant = -side * off.z;
+    }
   }
 }
 
@@ -1191,7 +1451,7 @@ $('#tLabels').classList.toggle('on', S.labels);
 toggle('#tSpin', 'spin');
 $('#tCtrl').addEventListener('click', () => { S.ctrlT = S.ctrlT ? 0 : 1; $('#tCtrl').classList.toggle('on', !!S.ctrlT); });
 toggle('#tWire', 'wire');
-toggle('#tGround', 'ground', () => { ground.visible = S.ground; });
+toggle('#tGround', 'ground', () => { ground.visible = cloudDeck.visible = S.ground; });
 toggle('#tClouds', 'clouds');
 $('#tTheme').addEventListener('click', () => {
   const dark = !isDark();
@@ -1206,9 +1466,12 @@ function applyTheme() {
   const dark = isDark();
   $('#tTheme').classList.toggle('on', dark);
   const gu = ground.material.uniforms;
-  gu.uColor.value.set(dark ? 0xaab8cf : 0xffffff);              // moonlit in the dark theme
-  gu.uLine.value.set(dark ? 0xa9b8ce : 0xa9b6c6);
-  gu.uOpacity.value = dark ? 0.96 : 0.9;
+  const du = cloudDeck.material.uniforms;
+  gu.uColor.value.set(dark ? 0x56637c : 0xffffff);              // moonlit in the dark theme
+  du.uColor.value.set(dark ? 0x6c7891 : 0xffffff);
+  gu.uHaze.value.set(dark ? 0x1a2233 : 0xc9d4e2);
+  du.uHaze.value.copy(gu.uHaze.value);
+  gu.uOpacity.value = du.uOpacity.value = 1;
   sky.visible = dark;         // no stars or aurora in a daylight sky
   secFrame.material.color.set(dark ? 0xff5a4e : 0xe0362b);
   const cu = cloudBanks.material.uniforms;
@@ -1253,7 +1516,7 @@ function frame() {
 }
 // debug / testing hook: advance the simulation without requestAnimationFrame (hidden tabs)
 window.__drone = {
-  THREE, scene, camera, controls, renderer, S, tour, parts, byName, cloudBanks, get flight() { return flight; },
+  THREE, scene, envScene, camera, controls, renderer, S, tour, parts, byName, cloudBanks, cloudDeck, ground, blur, get flight() { return flight; },
   advance(sec, fps = 30) { for (let t = 0; t < sec; t += 1 / fps) tick(1 / fps); },
   startTour, stopTour, setSection, setShell, select,
 };
@@ -1265,10 +1528,17 @@ function updateClouds(dt, time) {
   cloudBanks.material.uniforms.uAlpha.value = S.cloudsOp;
   cloudBanks.material.uniforms.uTime.value = time;
 }
+function renderFrame(dt) {
+  blur.amount = approach(blur.amount, smooth(0.02, 0.6, Math.max(S.explode, S.explodeT)), 3, dt);
+  renderer.setRenderTarget(null);
+  renderer.clear();
+  if (blur.amount > 0.01) blur.render(); else renderer.render(envScene, camera);
+  renderer.render(scene, camera);
+}
 function tick(dt) {
   simTime += dt;
   const time = simTime;
-  aurora.material.uniforms.uTime.value = ground.material.uniforms.uTime.value = time;
+  aurora.material.uniforms.uTime.value = ground.material.uniforms.uTime.value = cloudDeck.material.uniforms.uTime.value = time;
   updateClouds(dt, time);
   updateTour(dt);
   updateFlight(dt);
@@ -1287,7 +1557,7 @@ function tick(dt) {
   }
   controls.update();
   updateHover();
-  renderer.render(scene, camera);
+  renderFrame(dt);
   if (parts.length) {
     updateLabels();
     inkClock += dt;
@@ -1299,7 +1569,7 @@ function tick(dt) {
   if (statT > 0.5 && parts.length) {
     statT = 0;
     const i = renderer.info.render;
-    $('#stats').innerHTML = `${(totalTris / 1000).toFixed(1)}k tris · ${parts.length} parts<br>${interiorFill ? `interior ${Math.round(interiorFill * 100)} % filled<br>` : ''}${i.calls} draw calls · ${fps.toFixed(0)} fps<br>${lod === "hd" ? "HD" : "Lite"} model · ${(glbBytes / 1024).toFixed(0)} KB ${window.DRONE_EMBED ? "embedded" : "Draco"}`;
+    $('#stats').innerHTML = `${(totalTris / 1000).toFixed(1)}k tris · ${parts.length} parts<br>${interiorFill ? `interior ${Math.round(interiorFill * 100)} % filled<br>` : ''}${i.calls} draw calls · ${fps.toFixed(0)} fps<br>${lod === "hd" ? "HD" : "Lite"} model · ${(glbBytes / 1024).toFixed(0)} KB ${window.DRONE_EMBED ? "embedded" : "Draco"}<br>Ground: contains modified Copernicus Sentinel data 2023`;
   }
 }
 $('#tHD').addEventListener('click', () => loadModel(lod === 'hd' ? 'lite' : 'hd'));
