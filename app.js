@@ -110,12 +110,13 @@ const ground = new THREE.Mesh(new THREE.PlaneGeometry(GROUND_R * 2, GROUND_R * 2
     uniform float uOpacity, uHeight;
     uniform vec2 uFade;
     varying vec2 vP;
+    const float SOFT = 1.0;      // reads one mip coarser than the screen needs: slightly out of focus behind the drone
     // 1 inside the square of side s, easing to 0 over its outer tenth
     float inside(float s) { vec2 e = 0.5 - abs(vP / s); return smoothstep(0.0, 0.1, min(e.x, e.y)); }
     void main() {
-      vec3 col = texture2D(uMap2, vP / ${GROUND_SIZE[2].toFixed(1)} + 0.5).rgb;
-      col = mix(col, texture2D(uMap1, vP / ${GROUND_SIZE[1].toFixed(1)} + 0.5).rgb, inside(${GROUND_SIZE[1].toFixed(1)}) * uReady.y);
-      col = mix(col, texture2D(uMap0, vP / ${GROUND_SIZE[0].toFixed(1)} + 0.5).rgb, inside(${GROUND_SIZE[0].toFixed(1)}) * uReady.x);
+      vec3 col = texture2D(uMap2, vP / ${GROUND_SIZE[2].toFixed(1)} + 0.5, SOFT).rgb;
+      col = mix(col, texture2D(uMap1, vP / ${GROUND_SIZE[1].toFixed(1)} + 0.5, SOFT).rgb, inside(${GROUND_SIZE[1].toFixed(1)}) * uReady.y);
+      col = mix(col, texture2D(uMap0, vP / ${GROUND_SIZE[0].toFixed(1)} + 0.5, SOFT).rgb, inside(${GROUND_SIZE[0].toFixed(1)}) * uReady.x);
       float dist = length(vP);
       col = mix(col * uColor, uHaze, 0.45 * (1.0 - exp(-dist / 2000.0)));
       float angle = atan(uHeight, dist);
@@ -457,18 +458,20 @@ const MAT_NOISE = `
     return v;
   }`;
 const _matCache = {};
+// overall trim of the airframe: how much light its surfaces give back, and how much of the sky they mirror
+const MAT_LIGHT = 0.7, MAT_MIRROR = 0.1;
 function makeMaterial(src) {
   const key = (src.name.match(/^D_([a-z]+)/) || [])[1];
   const spec = MAT_SPECS[key];
   if (!spec) return src.clone();
   const m = new THREE.MeshPhysicalMaterial({
-    name: src.name, color: new THREE.Color(...spec.c), metalness: spec.m, roughness: spec.r,
-    clearcoat: spec.cc || 0, clearcoatRoughness: spec.ccr || 0,
+    name: src.name, color: new THREE.Color(...spec.c), metalness: spec.m, roughness: spec.r * (1 - MAT_MIRROR),
+    clearcoat: Math.min(1, (spec.cc || 0) + (spec.transmission ? 0 : MAT_MIRROR)), clearcoatRoughness: spec.ccr || 0.4,
     sheen: spec.sheen || 0, sheenRoughness: 0.8, sheenColor: new THREE.Color(0.25, 0.25, 0.27),
     transmission: spec.transmission || 0, ior: spec.ior || 1.5, thickness: spec.thickness || 0,
     attenuationColor: spec.att ? new THREE.Color(...spec.att) : new THREE.Color(1, 1, 1), attenuationDistance: spec.att ? 0.02 : Infinity,
     iridescence: spec.irid || 0, iridescenceIOR: 1.8, iridescenceThicknessRange: [250, 420],
-    envMap: scene.environment, envMapIntensity: spec.m > 0.5 ? 0.8 : 0.5,
+    envMap: scene.environment, envMapIntensity: (spec.m > 0.5 ? 0.8 : 0.5) * (1 + MAT_MIRROR) / MAT_LIGHT,
     side: src.side,
   });
   m.userData.hue = src.color.clone();
@@ -485,7 +488,9 @@ function makeMaterial(src) {
         float sv = surfaceVar(${spec.kind});
         roughnessFactor = clamp(roughnessFactor * (1.0 + uAmp * (sv - 0.5) * 1.6), 0.02, 1.0);`)
       .replace('#include <color_fragment>', `#include <color_fragment>
-        diffuseColor.rgb *= 1.0 + uAmp * (surfaceVar(${spec.kind}) - 0.5) * 1.2;`);
+        diffuseColor.rgb *= 1.0 + uAmp * (surfaceVar(${spec.kind}) - 0.5) * 1.2;`)
+      .replace('#include <opaque_fragment>', `outgoingLight = mix(totalEmissiveRadiance, outgoingLight, ${MAT_LIGHT.toFixed(2)});
+        #include <opaque_fragment>`);
   };
   return m;
 }
@@ -783,7 +788,7 @@ function updateParts(dt, time) {
       mat.opacity = op;
       mat.depthWrite = op > 0.5;
       mat.wireframe = S.wire;
-      HL.copy(ACCENT).multiplyScalar(hot * 0.22);
+      HL.copy(ACCENT).multiplyScalar(hot * 0.1);
       mat.emissive.copy(HL);
     }
     for (const m of p.meshes) m.castShadow = op > 0.5;
@@ -875,68 +880,47 @@ function buildLabels() {
 const _v = new THREE.Vector3();
 let areaCache = null;
 function freeArea() {
-  // screen rectangle labels may use: below the title and, where it spans the window, the quick panel; above the
-  // tour bar (the menus hide themselves)
+  // screen rectangle labels and the description card may use: below the title, above the dock. Room for the tour
+  // caption (above the dock on small screens) is always set aside, so labels don't shift when the tour starts or stops.
   if (areaCache) return areaCache;
   const W = innerWidth, H = innerHeight;
-  const tour = $('#tour'), tourB = getComputedStyle(tour).display !== 'none' ? tour.getBoundingClientRect() : null;
-  const head = $('header.title').getBoundingClientRect();
-  const quick = $('#quick').getBoundingClientRect();
-  const top = quick.width > W / 2 ? quick.bottom : head.bottom;
-  areaCache = { l: 8, r: W - 8, t: Math.max(top + 6, 8), b: (tourB && tourB.height ? tourB.top : H) - 8 };
+  const dock = $('#dock').getBoundingClientRect();
+  areaCache = { l: 12, r: W - 12, t: $('header.title').getBoundingClientRect().bottom + 6, dock: dock.top - 10, b: dock.top - (W >= 700 ? 10 : 92) };
+  areaCache.cy = H < 560 ? H / 2 : (areaCache.t + areaCache.b) / 2;      // the orbit point is drawn in the middle of it
   return areaCache;
 }
-addEventListener('resize', () => (areaCache = null));
+const dockSize = () => { document.documentElement.style.setProperty('--dock-h', $('#dock').offsetHeight + 'px'); areaCache = null; };
+addEventListener('resize', dockSize);
+dockSize();
 
-// ------------------------------------------------------------------ roll-out menus
-// Each menu rests as a small button and rolls out of it on hover, staying open while the pointer is on it.
-// Touch has no hover: a tap on the button opens the menu, a tap outside closes it. Phones use #mobileToggle.
-const MENUS = [...document.querySelectorAll('.autohide')];
-const tabOf = (el) => document.querySelector(`.menuTab[data-menu="${el.id}"]`);
-const REVEAL_PAD = 24, TAB_PAD = 4, HIDE_MS = 600;
-const hideTimers = new Map();
-let dragMenu = null, pinned = null, lastX = -1e4, lastY = -1e4;
-function showMenu(el, on) {
-  clearTimeout(hideTimers.get(el)); hideTimers.delete(el);
-  el.classList.toggle('shown', on);
-  tabOf(el).classList.toggle('open', on);
-}
-function within(node, x, y, pad) {
-  const b = node.getBoundingClientRect();
-  return b.width > 0 && x > b.left - pad && x < b.right + pad && y > b.top - pad && y < b.bottom + pad;
-}
-function keepMenu(el) {
-  return el === dragMenu || el === pinned || within(el, lastX, lastY, REVEAL_PAD) || !!el.querySelector(':focus-visible') || tabOf(el).matches(':focus-visible');
-}
-function hideSoon(el) {
-  if (!el.classList.contains('shown') || hideTimers.has(el)) return;
-  hideTimers.set(el, setTimeout(() => { hideTimers.delete(el); if (keepMenu(el)) hideSoon(el); else showMenu(el, false); }, HIDE_MS));
-}
-function trackPointer(x, y) {
-  lastX = x; lastY = y;
-  const hit = MENUS.find((el) => within(tabOf(el), x, y, TAB_PAD));
-  for (const el of MENUS) {
-    const open = el.classList.contains('shown');
-    if (hit) showMenu(el, el === hit);      // moving between the side-by-side buttons swaps menus at once
-    else if (open && within(el, x, y, REVEAL_PAD)) showMenu(el, true);
-    else if (open && el !== dragMenu) hideSoon(el);
+// ------------------------------------------------------------------ dock menus
+// One dock for every screen size. Its tabs open one sheet at a time, right above the dock: a tap (or click) opens
+// and closes it and a tap elsewhere puts it away; with a mouse, resting on a tab previews its sheet.
+const TABS = [...document.querySelectorAll('#dock [data-sheet]')];
+let openTab = null, pinnedTab = false, hideTimer = 0;
+function openSheet(tab, pin = false) {
+  clearTimeout(hideTimer);
+  openTab = tab;
+  pinnedTab = !!tab && pin;
+  for (const t of TABS) {
+    t.classList.toggle('open', t === tab);
+    t.setAttribute('aria-expanded', t === tab);
+    $('#' + t.dataset.sheet).classList.toggle('open', t === tab);
   }
+  document.body.classList.toggle('sheetOpen', !!tab);
+  card.settle = true;                             // the description card makes room for the sheet, or takes it back
 }
-const menuOf = (node) => MENUS.find((el) => el.contains(node) || tabOf(el).contains(node));
-addEventListener('pointermove', (e) => { if (e.pointerType !== 'touch') trackPointer(e.clientX, e.clientY); }, { passive: true });
-addEventListener('pointerdown', (e) => {
-  dragMenu = MENUS.find((el) => el.contains(e.target)) || null;   // keep a menu open while dragging its slider out of it
-  if (e.pointerType === 'touch' && !menuOf(e.target)) { pinned = null; MENUS.forEach((el) => showMenu(el, false)); }
-}, { passive: true });
-addEventListener('pointerup', () => { dragMenu = null; trackPointer(lastX, lastY); }, { passive: true });
-document.documentElement.addEventListener('pointerleave', () => { lastX = lastY = -1e4; MENUS.forEach(hideSoon); });
-for (const el of MENUS) tabOf(el).addEventListener('click', (e) => {
-  if (e.pointerType !== 'touch') { showMenu(el, true); return; }
-  pinned = el;
-  MENUS.forEach((m) => showMenu(m, m === el));
-});
-document.addEventListener('focusin', (e) => { const el = menuOf(e.target); if (el) showMenu(el, true); });
-document.addEventListener('focusout', (e) => { const el = menuOf(e.target); if (el) hideSoon(el); });
+const leaveSoon = () => { clearTimeout(hideTimer); hideTimer = setTimeout(() => { if (!pinnedTab) openSheet(null); }, 500); };
+for (const t of TABS) {
+  const sheet = $('#' + t.dataset.sheet);
+  t.addEventListener('click', () => (openTab === t && pinnedTab ? openSheet(null) : openSheet(t, true)));
+  t.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse' && !pinnedTab) openSheet(t); });
+  t.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') leaveSoon(); });
+  sheet.addEventListener('pointerenter', () => clearTimeout(hideTimer));
+  sheet.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse' && !e.buttons) leaveSoon(); });
+  sheet.addEventListener('pointerdown', () => (pinnedTab = true));
+}
+$('#stage').addEventListener('pointerdown', () => openSheet(null));
 
 // ------------------------------------------------------------------ label placement
 // Labels sit on a fixed ring around the drone. Every label owns a slot, in the order its part lies around the
@@ -958,7 +942,7 @@ function labelRing(W, H, box) {
   const size = bounds.getSize(_v);
   const half = Math.max(size.x, size.y, size.z) / 2 * (1 + 0.4 * S.explode);
   const dist = camera.position.distanceTo(controls.target);
-  const cx = W / 2, cy = H / 2;
+  const cx = W / 2, cy = box.cy;
   const fit = dist > half * 1.02 ? (H / 2) * half / (Math.sqrt(dist * dist - half * half) * Math.tan(camera.fov * Math.PI / 360)) : Infinity;
   // zoomed in, the drone outgrows the window: the ring stops at the largest one the window holds
   const rMax = Math.max(60, Math.min(Math.min(cy - box.t, box.b - cy) - 30 - RING_STAGGER, W / 2 - 90));
@@ -1015,9 +999,10 @@ function updateLabels() {
   for (const L of labelEls) {
     const p = L.p;
     partCenter(p, _v);
-    let show = (S.labels || p === S.focus || p === S.selected) && partVisible(p) && (p.opacity > 0.08 || (p.skin && S.shell !== 'hidden'));
+    let show = ((S.labels && H >= 450) || p === S.focus || p === S.selected) && partVisible(p) && (p.opacity > 0.08 || (p.skin && S.shell !== 'hidden'));
     if (fc && _v.distanceTo(fc) > 0.42 && p !== S.focus) show = false;
     if (S.section !== 'off' && clipPlane.distanceToPoint(_v) < -0.02) show = false;
+    if (p === S.selected) show = false;              // the card names it
     _v.project(camera);
     if (!show || _v.z > 1) { L.el.style.opacity = 0; L.el.style.pointerEvents = 'none'; L.line.style.opacity = 0; L.dot.style.opacity = 0; continue; }
     const ax = (_v.x * 0.5 + 0.5) * W, ay = (-_v.y * 0.5 + 0.5) * H;
@@ -1028,6 +1013,10 @@ function updateLabels() {
     const r = ring.R + L.level * RING_STAGGER * (tall > 1 ? 1.8 : 1) * Math.abs(s);
     const x = clamp(ring.cx + c * r + (c - 1) * L.w / 2, box.l, box.r - L.w);
     const y = clamp(ring.cy + s * r * tall + (s - 1) * L.h / 2, box.t, box.b - L.h);
+    if (S.selected && x < card.x + card.w + 4 && x + L.w > card.x - 4 && y < card.y + card.h + 4 && y + L.h > card.y - 4) {
+      L.el.style.opacity = L.line.style.opacity = L.dot.style.opacity = 0; L.el.style.pointerEvents = 'none';
+      continue;                                     // under the description card
+    }
     L.el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
     L.el.style.opacity = 1;
     L.el.style.pointerEvents = 'auto';
@@ -1061,7 +1050,7 @@ function buildPartList() {
       row.className = 'part';
       row.innerHTML = `<span class="sw" style="background:${hex(p.color)}"></span><span class="nm"></span><button class="eye" title="Show / hide">👁</button>`;
       row.querySelector('.nm').textContent = p.label;
-      row.addEventListener('click', () => select(p, true));
+      row.addEventListener('click', () => { select(p, true); if (innerWidth < 700) openSheet(null); });
       row.querySelector('.eye').addEventListener('click', (e) => { e.stopPropagation(); toggleHidden(p); });
       p.row = row;
       list.appendChild(row);
@@ -1080,15 +1069,102 @@ function select(p, focus) {
   stopTour();
   S.selected = p;
   parts.forEach((q) => q.row && q.row.classList.toggle('sel', q === p));
-  if (!p) { $('#info').classList.remove('show'); S.isolate = null; return; }
+  $('#info').classList.toggle('show', !!p);
+  document.body.classList.toggle('cardOpen', !!p);
+  if (!p) { S.isolate = null; return; }
   $('#infoTitle').textContent = p.label;
-  $('#infoMeta').textContent = `${p.group} · ${p.tris.toLocaleString()} triangles · node ${p.name}`;
+  $('#infoMeta').textContent = p.group;
   $('#infoDesc').textContent = p.desc;
   $('#infoHide').textContent = S.hidden.has(p.name) ? 'Show' : 'Hide';
   $('#infoIso').classList.toggle('on', S.isolate === p);
-  $('#info').classList.add('show');
   if (p.row) p.row.scrollIntoView({ block: 'nearest' });
   if (focus) focusPart(p);
+  card.fresh = true;
+}
+
+// ------------------------------------------------------------------ description card
+// The card sits as close to the selected part as it can without covering it, and off the rest of the airframe where
+// there is room. The test uses points on the part's real surface, not its box. Once placed it stays still, and moves
+// only when the view has turned so far that it would cover the part or has drifted away from it.
+const CARD_GAP = 22;
+const card = { x: 0, y: 0, w: 0, h: 0, fresh: false, clock: 0, lift: null, near: 0 };
+function surfacePoints(p, n) {
+  if (!p.samples) {
+    p.samples = [];
+    const total = p.meshes.reduce((a, m) => a + m.geometry.attributes.position.count, 0);
+    for (const m of p.meshes) {
+      const pos = m.geometry.attributes.position, step = Math.max(1, Math.floor(total / 240));
+      for (let i = 0; i < pos.count; i += step) p.samples.push([m, new THREE.Vector3().fromBufferAttribute(pos, i)]);
+    }
+  }
+  const out = [], step = Math.max(1, Math.floor(p.samples.length / n));
+  for (let i = 0; i < p.samples.length; i += step) {
+    const [m, v] = p.samples[i];
+    _v.copy(v).applyMatrix4(m.matrixWorld).project(camera);
+    if (_v.z < 1) out.push((_v.x * 0.5 + 0.5) * innerWidth, (-_v.y * 0.5 + 0.5) * innerHeight);
+  }
+  return out;
+}
+// [share of the points inside the rectangle, distance from it to the nearest point]
+function coverage(pts, x, y, w, h) {
+  let inside = 0, near = 1e9;
+  for (let i = 0; i < pts.length; i += 2) {
+    const dx = Math.max(x - pts[i], 0, pts[i] - x - w), dy = Math.max(y - pts[i + 1], 0, pts[i + 1] - y - h);
+    const d = Math.hypot(dx, dy);
+    if (d < 1) inside++;
+    if (d < near) near = d;
+  }
+  return [pts.length ? inside / (pts.length / 2) : 0, near];
+}
+function placeCard(p) {
+  const el = $('#info'), box = freeArea();
+  card.w = el.offsetWidth; card.h = el.offsetHeight;
+  const own = surfacePoints(p, 240), rest = [];
+  for (const q of parts) if (q !== p && partVisible(q) && q.opacity > 0.3) rest.push(...surfacePoints(q, 24));
+  const x1 = Math.max(box.l, box.r - card.w), y1 = Math.max(box.t, box.dock - card.h);
+  const sheet = openTab && innerWidth >= 700 ? $('#' + openTab.dataset.sheet).getBoundingClientRect() : null;
+  let best = Infinity;
+  for (let i = 0; i <= 24; i++) for (let j = 0; j <= 18; j++) {
+    const x = box.l + (x1 - box.l) * i / 24, y = box.t + (y1 - box.t) * j / 18;
+    if (sheet && x < sheet.right + 8 && x + card.w > sheet.left - 8 && y + card.h > sheet.top - 8) continue;
+    const [cov, near] = coverage(own, x, y, card.w, card.h);
+    const score = cov * 6000 + (cov > 0 ? 1500 : 0) + Math.abs(near - CARD_GAP) * (near < CARD_GAP ? 6 : 1) + coverage(rest, x, y, card.w, card.h)[0] * 450;
+    if (score < best) { best = score; card.x = x; card.y = y; card.near = near; }
+  }
+  el.style.transform = `translate(${card.x.toFixed(0)}px, ${card.y.toFixed(0)}px)`;
+}
+function updateCard(dt) {
+  const p = S.selected, line = $('#cardLine'), dot = $('#cardDot');
+  // the picture is shifted so the drone sits mid-way between title and dock; on phones a little higher still while
+  // a part is selected, so the part and the card both fit
+  const narrow = innerWidth < 700 && innerHeight > innerWidth;
+  const centre = innerHeight / 2 - freeArea().cy;
+  const lift = centre + (p && narrow ? Math.min($('#info').offsetHeight * 0.25, innerHeight * 0.08) : 0);
+  card.lift = card.lift === null ? lift : approach(card.lift, lift, 5, dt);
+  if (Math.abs(card.lift) > 0.5) camera.setViewOffset(innerWidth, innerHeight, 0, card.lift, innerWidth, innerHeight);
+  else if (camera.view && camera.view.enabled) camera.clearViewOffset();
+  line.style.opacity = dot.style.opacity = p && partVisible(p) && !(openTab && innerWidth < 700) ? 1 : 0;
+  if (!p) return;
+  card.clock += dt;
+  const moving = !!flight || Math.abs(card.lift - lift) > 2 || Math.abs(S.explode - S.explodeT) > 0.01;
+  if (card.fresh) {                              // straight to its place, without sliding in from the last one
+    $('#info').style.transition = 'none';
+    placeCard(p);
+    $('#info').offsetWidth;
+    $('#info').style.transition = '';
+    card.fresh = false; card.settle = true;
+  } else if (card.settle && !moving) { placeCard(p); card.settle = false; } else if (card.clock > 0.25) {
+    card.clock = 0;
+    if (moving) card.settle = true;
+    const [cov, near] = coverage(surfacePoints(p, 120), card.x, card.y, card.w, card.h);
+    if (cov > 0.005 || near < 6 || near > card.near + 90 || card.h !== $('#info').offsetHeight) placeCard(p);
+  }
+  partCenter(p, _v).project(camera);
+  const ax = (_v.x * 0.5 + 0.5) * innerWidth, ay = (-_v.y * 0.5 + 0.5) * innerHeight;
+  const b = $('#info').getBoundingClientRect();
+  line.setAttribute('x1', ax); line.setAttribute('y1', ay);
+  line.setAttribute('x2', clamp(ax, b.left + 14, b.right - 14)); line.setAttribute('y2', clamp(ay, b.top + 14, b.bottom - 14));
+  dot.setAttribute('cx', ax); dot.setAttribute('cy', ay);
 }
 
 function focusPart(p, dur = 1.1) {
@@ -1158,7 +1234,7 @@ const TOUR = [
     cam: [-3.9, 2.6, 4.1], tgt: [0, 0.1, 0], shell: 'solid', ex: 1, orbit: 1.0, d: 9 },
   { t: 'Wing structure', x: 'Ribs, carbon spars, servos and pushrods drop out from under the wing skin.',
     cam: [-0.6, 0.35, 2.5], tgt: [0.05, -0.05, 1.1], shell: 'solid', ex: 1, focus: 'Wing_Structure_L', orbit: 0.3, d: 7 },
-  { t: 'Re-assembled', x: 'Use the panels to cut, explode, isolate parts, or press play to watch the tour again.',
+  { t: 'Re-assembled', x: 'Tap any part to read about it, or open Inside to cut through the airframe.',
     cam: [-3.2, 1.5, 3.4], tgt: [0, 0, 0], shell: 'cutaway', ex: 0, orbit: 0.8, d: 7 },
 ];
 const tour = { on: false, i: 0, t: 0 };
@@ -1206,8 +1282,10 @@ function startTour(i = 0) {
   if (!tour.on) { tour.labels = S.labels; setLabels(true); }
   tour.on = true;
   $('#tourPlay').textContent = '❚❚';
+  document.body.classList.add('touring');
   S.selected = null;
   $('#info').classList.remove('show');
+  document.body.classList.remove('cardOpen');
   applyStep(i);
 }
 function stopTour() {
@@ -1218,6 +1296,7 @@ function stopTour() {
   S.focus = null;
   flight = null;
   $('#tourPlay').textContent = '▶';
+  document.body.classList.remove('touring');
   controls.autoRotate = S.rotate;
 }
 function updateTour(dt) {
@@ -1290,7 +1369,7 @@ function segHandler(sel, fn) {
 }
 segHandler('#shellSeg', (v) => setShell(v));
 segHandler('#secSeg', (v) => { S.sweep = null; setSection(v); });
-segHandler('#viewSeg', (v) => { const [p, t] = VIEWS[v]; flyTo(new THREE.Vector3(...p), new THREE.Vector3(...t), 1.2); });
+segHandler('.viewSeg', (v) => { const [p, t] = VIEWS[v]; flyTo(new THREE.Vector3(...p), new THREE.Vector3(...t), 1.2); });
 $('#explode').addEventListener('input', (e) => { stopTour(); S.explodeT = +e.target.value; });
 $('#secPos').addEventListener('input', (e) => {
   stopTour();
@@ -1329,8 +1408,8 @@ function applyTheme() {
   const dark = isDark();
   $('#tTheme').classList.toggle('on', dark);
   const gu = ground.material.uniforms;
-  gu.uColor.value.set(dark ? 0x465268 : 0xeef0f2);              // moonlit in the dark theme
-  gu.uHaze.value.set(dark ? 0x1a2233 : 0xc9d4e2);
+  gu.uColor.value.set(dark ? 0x313949 : 0xa7a8a9);              // moonlit in the dark theme
+  gu.uHaze.value.set(dark ? 0x121824 : 0x9fa9b6);
   renderer.toneMappingExposure = dark ? 0.6 : 0.95;             // less light on the airframe at night
   sky.visible = dark;         // no stars or aurora in a daylight sky
   secFrame.material.color.set(dark ? 0xff5a4e : 0xe0362b);
@@ -1348,13 +1427,11 @@ $('#infoIso').addEventListener('click', () => {
   $('#infoIso').classList.toggle('on', !!S.isolate);
 });
 $('#infoHide').addEventListener('click', () => S.selected && toggleHidden(S.selected));
-$('#mParts').addEventListener('click', () => { $('#partsPanel').classList.toggle('open'); $('#tools').classList.remove('open'); areaCache = null; });
-$('#mTools').addEventListener('click', () => { $('#tools').classList.toggle('open'); $('#partsPanel').classList.remove('open'); areaCache = null; });
 addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT') return;
   if (e.key === ' ') { e.preventDefault(); tour.on ? stopTour() : startTour(tour.i); }
   if (e.key === 'e') { stopTour(); S.explodeT = S.explodeT > 0.5 ? 0 : 1; $('#explode').value = S.explodeT; }
-  if (e.key === 'Escape') select(null);
+  if (e.key === 'Escape') { if (openTab) openSheet(null); else select(null); }
 });
 addEventListener('resize', () => {
   camera.aspect = viewAspect();
@@ -1398,6 +1475,7 @@ function tick(dt) {
   }
   S.secPos = approach(S.secPos, S.secPosT, 6, dt);
   $('#secPos').value = S.secPos;
+  $('#secMore').hidden = S.section === 'off';
   $('#explodeOut').textContent = Math.round(S.explode * 100) + '%';
   if (!tour.on) $('#explode').value = S.explodeT;
   if (parts.length) {
@@ -1408,6 +1486,7 @@ function tick(dt) {
   updateHover();
   renderFrame(dt);
   if (parts.length) {
+    updateCard(dt);
     updateLabels();
     inkClock += dt;
     if (inkClock >= INK_EVERY) { inkClock = 0; updateInk(); }
@@ -1418,7 +1497,7 @@ function tick(dt) {
   if (statT > 0.5 && parts.length) {
     statT = 0;
     const i = renderer.info.render;
-    $('#stats').innerHTML = `${(totalTris / 1000).toFixed(1)}k tris · ${parts.length} parts<br>${interiorFill ? `interior ${Math.round(interiorFill * 100)} % filled<br>` : ''}${i.calls} draw calls · ${fps.toFixed(0)} fps<br>${lod === "hd" ? "HD" : "Lite"} model · ${(glbBytes / 1024).toFixed(0)} KB ${window.DRONE_EMBED ? "embedded" : "Draco"}<br>Ground photos © Norwegian Polar Institute (npolar.no), CC BY 4.0`;
+    $('#stats').innerHTML = `${(totalTris / 1000).toFixed(1)}k tris · ${parts.length} parts<br>${interiorFill ? `interior ${Math.round(interiorFill * 100)} % filled<br>` : ''}${i.calls} draw calls · ${fps.toFixed(0)} fps<br>${lod === "hd" ? "HD" : "Lite"} model · ${(glbBytes / 1024).toFixed(0)} KB ${window.DRONE_EMBED ? "embedded" : "Draco"}`;
   }
 }
 $('#tHD').addEventListener('click', () => loadModel(lod === 'hd' ? 'lite' : 'hd'));
