@@ -58,61 +58,44 @@ const fill = new THREE.DirectionalLight(0xdfe8ff, 0.6);
 fill.position.set(-4, 2, 4);
 scene.add(fill);
 
-// The environment (ground, cloud deck, sky) lives in its own scene: it is drawn first, and in the exploded view it is
+// The environment (ground, sky) lives in its own scene: it is drawn first, and in the exploded view it is
 // drawn into a small render target and blurred, so the parts stand out against it.
 const envScene = new THREE.Scene();
 
-// ground 100 m below the drone: real Sentinel-2 imagery of the Swedish mountains in late May (snowfields, dark
-// valleys, half-frozen lakes), shown as if from a few kilometres up: one scene metre stands for 20 m of terrain. A
-// sharp 41 km window sits under the drone inside the whole 110 km tile; it eases out by viewing angle to nothing
-// at the rim (in metres it would pile up into a thin line at the horizon) and takes on a little aerial haze.
-const GROUND_Y = -100, GROUND_R = 2700, GROUND_FADE = 150;
-const SAT = { tile: 10980, near0: 1550, nearSize: 4096, centre: 3598, pxPerM: 2 };   // source pixels (10 m)
-// sun of the image (22 May, mid-morning, south-south-east, 42 degrees up), used for the cloud light and shadows
-const SUN = new THREE.Vector3(0.25, 0.67, 0.70).normalize();
-const CLOUD_H = 45, CLOUD_WIND = [1.3, 0.45];
-const SAT_URLS = window.DRONE_GROUND || { near: './ground_near.webp', far: './ground_far.webp' };
-function satTexture(url) {
-  const t = new THREE.TextureLoader().load(url);
+// ground 100 m below the drone: aerial photographs of glaciers and ridges in Heer Land, Svalbard (Norwegian Polar
+// Institute, 2008-2012), shown as if from 800 m up: one scene metre stands for 8 m of terrain. Three nested
+// squares, each 4096 px, keep it sharp from straight below the drone out to the rim, where it eases out by viewing
+// angle to nothing (in metres it would pile up into a thin line at the horizon) and takes on a little aerial haze.
+const GROUND_Y = -100, GROUND_R = 2700, GROUND_FADE = 420;
+const GROUND_SIZE = [360, 1150, 5400];          // side of each square, scene metres (see scripts/sat_tool.html)
+const GROUND_URLS = window.DRONE_GROUND || ['./ground_0.webp', './ground_1.webp', './ground_2.webp'];
+const groundReady = [0, 0, 0];                  // each level fades in once its image has arrived
+function groundTexture(url, i) {
+  const t = new THREE.TextureLoader().load(url, (tex) => {
+    // phones: half size is as sharp as their screens can show, at a quarter of the memory
+    const im = tex.image, lim = Math.min(renderer.capabilities.maxTextureSize, Math.min(screen.width, screen.height) < 600 ? 2048 : 4096);
+    if (im.width > lim) {
+      const c = document.createElement('canvas');
+      c.width = c.height = lim;
+      const g = c.getContext('2d');
+      g.imageSmoothingQuality = 'high';
+      g.drawImage(im, 0, 0, lim, lim);
+      tex.image = c;
+    }
+    groundReady[i] = 1;
+  });
   t.colorSpace = THREE.SRGBColorSpace;
   t.flipY = false;
   t.anisotropy = renderer.capabilities.getMaxAnisotropy();
-  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
   return t;
 }
-// cumulus field shared by the deck and the shadows it casts: a domain-warped, eroded fbm, read as cloud thickness
-const CLOUD_GLSL = `
-  float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-  float noise(vec2 p) {
-    vec2 i = floor(p), f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
-  }
-  float fbm(vec2 p, float px) {
-    float v = 0.0, a = 0.5, sum = 0.0;
-    for (int i = 0; i < 5; i++) {
-      v += a * mix(noise(p), 0.5, smoothstep(0.25, 0.7, px));
-      sum += a;
-      p = mat2(1.6, 1.2, -1.2, 1.6) * p + 17.0;
-      px *= 2.0;
-      a *= 0.5;
-    }
-    return v / sum;
-  }
-  float cloud(vec2 p, float px) {
-    vec2 q = p / 55.0;
-    q += 0.55 * vec2(noise(q * 0.45 + 1.7), noise(q * 0.45 + 9.2));
-    float cover = smoothstep(0.4, 0.8, noise(p / 520.0 + 3.0));        // fields of cumulus with clear gaps
-    float d = fbm(q, px / 55.0) - (0.73 - 0.13 * cover);
-    d -= 0.07 * (1.0 - abs(2.0 * noise(q * 6.0 + 4.0) - 1.0));          // cauliflower edges
-    return clamp(d * 5.0, 0.0, 1.0);
-  }`;
 const ground = new THREE.Mesh(new THREE.PlaneGeometry(GROUND_R * 2, GROUND_R * 2), new THREE.ShaderMaterial({
   transparent: true, depthWrite: false,
   uniforms: {
-    uTime: { value: 0 }, uColor: { value: new THREE.Color() }, uHaze: { value: new THREE.Color() }, uOpacity: { value: 1 },
+    uColor: { value: new THREE.Color() }, uHaze: { value: new THREE.Color() }, uOpacity: { value: 1 },
     uFade: { value: new THREE.Vector2(Math.atan(-GROUND_Y / GROUND_FADE), Math.atan(-GROUND_Y / GROUND_R)) }, uHeight: { value: -GROUND_Y },
-    uNear: { value: satTexture(SAT_URLS.near) }, uFar: { value: satTexture(SAT_URLS.far) },
+    uMap0: { value: groundTexture(GROUND_URLS[0], 0) }, uMap1: { value: groundTexture(GROUND_URLS[1], 1) }, uMap2: { value: groundTexture(GROUND_URLS[2], 2) },
+    uReady: { value: new THREE.Vector3() },
   },
   vertexShader: `
     varying vec2 vP;
@@ -122,25 +105,21 @@ const ground = new THREE.Mesh(new THREE.PlaneGeometry(GROUND_R * 2, GROUND_R * 2
       gl_Position = projectionMatrix * viewMatrix * w;
     }`,
   fragmentShader: `
-    uniform sampler2D uNear, uFar;
-    uniform vec3 uColor, uHaze;
-    uniform float uTime, uOpacity, uHeight;
+    uniform sampler2D uMap0, uMap1, uMap2;
+    uniform vec3 uColor, uHaze, uReady;
+    uniform float uOpacity, uHeight;
     uniform vec2 uFade;
     varying vec2 vP;
-    ${CLOUD_GLSL}
+    // 1 inside the square of side s, easing to 0 over its outer tenth
+    float inside(float s) { vec2 e = 0.5 - abs(vP / s); return smoothstep(0.0, 0.1, min(e.x, e.y)); }
     void main() {
-      vec2 src = ${SAT.centre.toFixed(1)} + vP * ${SAT.pxPerM.toFixed(1)};
-      vec2 uvN = (src - ${SAT.near0.toFixed(1)}) / ${SAT.nearSize.toFixed(1)}, uvF = src / ${SAT.tile.toFixed(1)};
-      vec2 eN = min(uvN, 1.0 - uvN), eF = min(uvF, 1.0 - uvF);
-      vec3 col = mix(texture2D(uFar, uvF).rgb, texture2D(uNear, clamp(uvN, 0.0, 1.0)).rgb, smoothstep(0.0, 0.05, min(eN.x, eN.y)));
-      // shadows of the cumulus deck, cast along the sun from ${CLOUD_H} m up
-      vec2 cp = vP + ${(SUN.x / SUN.y * CLOUD_H).toFixed(2)} * vec2(1.0, 0.0) + vec2(0.0, ${(SUN.z / SUN.y * CLOUD_H).toFixed(2)}) - vec2(${CLOUD_WIND[0].toFixed(2)}, ${CLOUD_WIND[1].toFixed(2)}) * uTime;
-      float px = max(fwidth(cp).x, fwidth(cp).y);
-      col *= 1.0 - 0.6 * smoothstep(0.0, 0.5, cloud(cp, px));
+      vec3 col = texture2D(uMap2, vP / ${GROUND_SIZE[2].toFixed(1)} + 0.5).rgb;
+      col = mix(col, texture2D(uMap1, vP / ${GROUND_SIZE[1].toFixed(1)} + 0.5).rgb, inside(${GROUND_SIZE[1].toFixed(1)}) * uReady.y);
+      col = mix(col, texture2D(uMap0, vP / ${GROUND_SIZE[0].toFixed(1)} + 0.5).rgb, inside(${GROUND_SIZE[0].toFixed(1)}) * uReady.x);
       float dist = length(vP);
-      col = mix(col * uColor, uHaze, 0.55 * (1.0 - exp(-dist / 1400.0)));
+      col = mix(col * uColor, uHaze, 0.45 * (1.0 - exp(-dist / 2000.0)));
       float angle = atan(uHeight, dist);
-      gl_FragColor = vec4(col, smoothstep(uFade.y, uFade.x, angle) * smoothstep(0.0, 0.02, min(eF.x, eF.y)) * uOpacity);
+      gl_FragColor = vec4(col, smoothstep(uFade.y, uFade.x, angle) * uOpacity * uReady.z);
       gl_FragColor = sRGBTransferOETF(gl_FragColor);   // display values in both the canvas and the blur target
     }`,
 }));
@@ -148,121 +127,6 @@ ground.rotation.x = -Math.PI / 2;
 ground.position.y = GROUND_Y;
 ground.renderOrder = -2;
 envScene.add(ground);
-
-// the cumulus deck itself, 45 m above the ground (so it shifts against the terrain as the view turns): a
-// height field of cloud thickness lit as domed tops, bright on the sun side, blue-grey in shade, with thin
-// translucent edges that glow when the sun is behind them
-const cloudDeck = new THREE.Mesh(new THREE.PlaneGeometry(GROUND_R * 2, GROUND_R * 2), new THREE.ShaderMaterial({
-  transparent: true, depthWrite: false,
-  uniforms: {
-    uTime: { value: 0 }, uColor: { value: new THREE.Color() }, uHaze: { value: new THREE.Color() }, uOpacity: { value: 1 },
-    uFade: { value: ground.material.uniforms.uFade.value }, uHeight: { value: -GROUND_Y - CLOUD_H },
-  },
-  vertexShader: ground.material.vertexShader,
-  fragmentShader: `
-    uniform vec3 uColor, uHaze;
-    uniform float uTime, uOpacity, uHeight;
-    uniform vec2 uFade;
-    varying vec2 vP;
-    ${CLOUD_GLSL}
-    void main() {
-      const vec3 SUN = vec3(${SUN.x.toFixed(3)}, ${SUN.y.toFixed(3)}, ${SUN.z.toFixed(3)});
-      vec2 p = vP - vec2(${CLOUD_WIND[0].toFixed(2)}, ${CLOUD_WIND[1].toFixed(2)}) * uTime;
-      float px = max(fwidth(p).x, fwidth(p).y);
-      float h = cloud(p, px);
-      if (h < 0.003) discard;
-      float e = max(1.6, px);
-      vec2 g = vec2(cloud(p + vec2(e, 0.0), px) - h, cloud(p + vec2(0.0, e), px) - h) / e;
-      vec3 n = normalize(vec3(-g.x * 14.0, 1.0, -g.y * 14.0));
-      float toSun = cloud(p + SUN.xz * 6.0, px);                         // thicker cloud toward the sun shades this side
-      float lit = clamp(dot(n, SUN) * 0.9 + 0.25 - 0.9 * max(toSun - h, 0.0), 0.0, 1.0);
-      vec3 col = mix(vec3(0.50, 0.56, 0.66), vec3(1.0, 0.99, 0.97), lit);
-      col += vec3(0.25, 0.24, 0.22) * (1.0 - smoothstep(0.05, 0.4, h)) * smoothstep(0.0, 0.5, h - toSun + 0.3);
-      float dist = length(vP);
-      col = mix(col * uColor, uHaze, 0.45 * (1.0 - exp(-dist / 1400.0)));
-      float angle = atan(uHeight, dist);
-      gl_FragColor = vec4(col, smoothstep(0.0, 0.32, h) * smoothstep(uFade.y, uFade.x, angle) * uOpacity);
-      gl_FragColor = sRGBTransferOETF(gl_FragColor);
-    }`,
-}));
-cloudDeck.rotation.x = -Math.PI / 2;
-cloudDeck.position.y = GROUND_Y + CLOUD_H;
-cloudDeck.renderOrder = -1;
-envScene.add(cloudDeck);
-
-// cloud banks at flight level that stream past the drone, nose to tail, keeping clear of it: soft camera-facing wisps in
-// clumps, on a loop that fades them in far ahead and out far behind. Drawn after the airframe so it sits inside them.
-const CLOUD_SPAN = 34, CLOUD_SPEED = 4.5;   // loop half-length (m) and slow-motion air speed (m/s)
-const cloudBanks = (() => {
-  let seed = 7;
-  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
-  // bank centres: off to the sides, above and below, never through the airframe
-  const banks = [[0, -1.5, 6.5], [0, 1.8, -6.5], [0, -3.4, 0.8], [0, 2.9, 4.4], [0, -1.6, 9.5], [0, 0.9, -10], [0, 3.8, -2.2], [0, -2.6, -5.4]];
-  const off = [], shape = [];
-  banks.forEach((b, i) => {
-    const x0 = -CLOUD_SPAN + (i + 0.5) * (2 * CLOUD_SPAN / banks.length);
-    for (let k = 0; k < 40; k++) {
-      const u = rnd() * 2 - 1, v = rnd() * 2 - 1, t = rnd() * 2 - 1, d = Math.cbrt(rnd());
-      const n = Math.hypot(u, v, t) || 1;
-      off.push(x0 + (u / n) * d * 4.0, b[1] + (v / n) * d * 0.7, b[2] + (t / n) * d * 2.6);
-      shape.push(0.8 + rnd() * 1.8, rnd() * Math.PI * 2, rnd(), 0.55 + rnd() * 0.45);
-    }
-  });
-  const g = new THREE.InstancedBufferGeometry().copy(new THREE.PlaneGeometry(1, 1));
-  g.setAttribute('aOffset', new THREE.InstancedBufferAttribute(new Float32Array(off), 3));
-  g.setAttribute('aShape', new THREE.InstancedBufferAttribute(new Float32Array(shape), 4));
-  g.instanceCount = off.length / 3;
-  const m = new THREE.Mesh(g, new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false,
-    uniforms: { uTime: { value: 0 }, uAlpha: { value: 0 }, uTop: { value: new THREE.Color() }, uBottom: { value: new THREE.Color() }, uDensity: { value: 0.2 } },
-    vertexShader: `
-      attribute vec3 aOffset;
-      attribute vec4 aShape;   // size, spin, seed, strength
-      uniform float uTime;
-      varying vec2 vUv;
-      varying float vSeed, vFade;
-      void main() {
-        vec3 c = aOffset;
-        c.x = mod(c.x + uTime * ${CLOUD_SPEED.toFixed(2)} + ${CLOUD_SPAN.toFixed(1)}, ${(2 * CLOUD_SPAN).toFixed(1)}) - ${CLOUD_SPAN.toFixed(1)};
-        vec4 mv = modelViewMatrix * vec4(c, 1.0);
-        float cs = cos(aShape.y), sn = sin(aShape.y);
-        mv.xy += mat2(cs, sn, -sn, cs) * position.xy * aShape.x;
-        gl_Position = projectionMatrix * mv;
-        vUv = position.xy;
-        vSeed = aShape.z;
-        // in at the far end of the loop, out at the near end; thinned right at the camera so it never whites out
-        vFade = aShape.w * smoothstep(${CLOUD_SPAN.toFixed(1)}, ${(CLOUD_SPAN * 0.6).toFixed(1)}, abs(c.x))
-          * smoothstep(0.35, 1.8, -mv.z)
-          * smoothstep(4.0, 6.5, length(c));                                // nothing within a few metres of the drone
-      }`,
-    fragmentShader: `
-      uniform float uTime, uAlpha, uDensity;
-      uniform vec3 uTop, uBottom;
-      varying vec2 vUv;
-      varying float vSeed, vFade;
-      float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-      float noise(vec2 p) {
-        vec2 i = floor(p), f = fract(p);
-        f = f * f * (3.0 - 2.0 * f);
-        return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
-      }
-      void main() {
-        float r = length(vUv) * 2.0;
-        if (r > 1.0) discard;
-        vec2 p = vUv * 3.2 + vSeed * 31.0 + vec2(uTime * 0.05, 0.0);
-        float n = 0.55 * noise(p) + 0.3 * noise(p * 2.3 + 7.0) + 0.15 * noise(p * 5.1 + 3.0);
-        float a = smoothstep(0.08, 0.8, (1.0 - r) * (0.2 + 1.3 * n) - 0.1) * vFade * uDensity * uAlpha;
-        if (a < 0.002) discard;
-        gl_FragColor = vec4(mix(uBottom, uTop, clamp(vUv.y + 0.5 + 0.3 * (n - 0.5), 0.0, 1.0)), a);
-        #include <colorspace_fragment>
-      }`,
-  }));
-  m.frustumCulled = false;
-  m.renderOrder = 1100;
-  m.visible = false;
-  return m;
-})();
-scene.add(cloudBanks);
 
 function radialTexture(size, stops) {
   const c = document.createElement('canvas');
@@ -426,7 +290,7 @@ const S = {
   explode: 0, explodeT: 0, ctrl: 0, ctrlT: 0,
   shell: 'cutaway', skinOp: 1, cut: 0,
   section: 'off', secPos: 0.5, secPosT: 0.5, flip: false, caps: true, sweep: null,
-  labels: innerWidth > 700, rotate: true, spin: false, spinRate: 0, wire: false, ground: true, clouds: true, cloudsOp: 0,
+  labels: innerWidth > 700, rotate: true, spin: false, spinRate: 0, wire: false, ground: true,
   hovered: null, selected: null, isolate: null, focus: null,
   hidden: new Set(),
 };
@@ -534,33 +398,33 @@ function ownMeshes(o) {
 
 // ------------------------------------------------------------------ materials
 // Every palette colour from the Blender build becomes a near-black physical material: what tells them apart is how
-// they take light (clear-coated carbon weave, brushed anodised metal, satin plastics, rubber, glass and coated
+// they take light (matte carbon weave, bead-blasted and brushed metal, dull plastics, rubber, glass and coated
 // lenses that refract). A little object-space noise varies roughness and tone so no surface reads as flat CG.
 // kind: 0 plain, 1 carbon twill, 2 brushed metal, 3 fine grain (paint / plastic), 4 fabric
 const MAT_SPECS = {
-  skin:   { c: [0.010, 0.011, 0.012], m: 0.0, r: 0.5, cc: 0.85, ccr: 0.18, kind: 1, amp: 0.25 },
-  blue:   { c: [0.010, 0.011, 0.013], m: 0.0, r: 0.5, cc: 0.85, ccr: 0.18, kind: 1, amp: 0.25 },
-  carbon: { c: [0.012, 0.012, 0.013], m: 0.0, r: 0.38, cc: 1.0, ccr: 0.08, kind: 1, amp: 0.35 },
-  white:  { c: [0.030, 0.031, 0.033], m: 0.0, r: 0.42, cc: 0.4, ccr: 0.3, kind: 3, amp: 0.2 },
-  grey:   { c: [0.022, 0.023, 0.025], m: 0.3, r: 0.45, kind: 3, amp: 0.25 },
-  dark:   { c: [0.012, 0.012, 0.013], m: 0.1, r: 0.5, kind: 3, amp: 0.25 },
-  alu:    { c: [0.055, 0.057, 0.062], m: 1.0, r: 0.32, kind: 2, amp: 0.45 },
-  silver: { c: [0.060, 0.062, 0.066], m: 1.0, r: 0.26, kind: 2, amp: 0.4 },
-  gold:   { c: [0.110, 0.075, 0.030], m: 1.0, r: 0.3, kind: 3, amp: 0.2 },
-  copper: { c: [0.095, 0.045, 0.025], m: 1.0, r: 0.34, kind: 2, amp: 0.3 },
-  pcb:    { c: [0.008, 0.022, 0.012], m: 0.0, r: 0.4, cc: 0.6, ccr: 0.2, kind: 3, amp: 0.2 },
-  chip:   { c: [0.008, 0.008, 0.009], m: 0.0, r: 0.34, kind: 3, amp: 0.15 },
-  red:    { c: [0.045, 0.006, 0.005], m: 0.0, r: 0.45, cc: 0.3, ccr: 0.3, kind: 3, amp: 0.2 },
-  orange: { c: [0.045, 0.016, 0.004], m: 0.0, r: 0.45, cc: 0.3, ccr: 0.3, kind: 3, amp: 0.2 },
-  yellow: { c: [0.045, 0.032, 0.004], m: 0.0, r: 0.45, cc: 0.3, ccr: 0.3, kind: 3, amp: 0.2 },
-  green:  { c: [0.004, 0.035, 0.010], m: 0.0, r: 0.4, cc: 0.3, ccr: 0.3, kind: 3, amp: 0.2 },
-  wblue:  { c: [0.004, 0.012, 0.045], m: 0.0, r: 0.45, cc: 0.3, ccr: 0.3, kind: 3, amp: 0.2 },
-  cell:   { c: [0.006, 0.012, 0.035], m: 0.0, r: 0.3, cc: 0.7, ccr: 0.12, kind: 3, amp: 0.15 },
-  beige:  { c: [0.040, 0.037, 0.031], m: 0.0, r: 0.85, sheen: 0.6, kind: 4, amp: 0.3 },
-  foam:   { c: [0.016, 0.017, 0.019], m: 0.0, r: 0.95, kind: 4, amp: 0.35 },
-  rubber: { c: [0.008, 0.008, 0.008], m: 0.0, r: 0.82, kind: 3, amp: 0.3 },
-  glass:  { c: [0.55, 0.62, 0.64], m: 0.0, r: 0.04, transmission: 1, ior: 1.5, thickness: 0.006, att: [0.06, 0.09, 0.1], kind: 0, amp: 0.1 },
-  lens:   { c: [0.5, 0.48, 0.58], m: 0.0, r: 0.03, transmission: 1, ior: 1.62, thickness: 0.02, att: [0.05, 0.03, 0.09], irid: 1, kind: 0, amp: 0.05 },
+  skin:   { c: [0.010, 0.011, 0.012], m: 0.0, r: 0.66, cc: 0.22, ccr: 0.52, kind: 1, amp: 0.25 },
+  blue:   { c: [0.010, 0.011, 0.013], m: 0.0, r: 0.66, cc: 0.22, ccr: 0.52, kind: 1, amp: 0.25 },
+  carbon: { c: [0.012, 0.012, 0.013], m: 0.0, r: 0.69, cc: 0.18, ccr: 0.54, kind: 1, amp: 0.35 },
+  white:  { c: [0.030, 0.031, 0.033], m: 0.0, r: 0.71, cc: 0.07, ccr: 0.65, kind: 3, amp: 0.2 },
+  grey:   { c: [0.022, 0.023, 0.025], m: 0.3, r: 0.73, kind: 3, amp: 0.25 },
+  dark:   { c: [0.012, 0.012, 0.013], m: 0.1, r: 0.75, kind: 3, amp: 0.25 },
+  alu:    { c: [0.055, 0.057, 0.062], m: 1.0, r: 0.56, kind: 2, amp: 0.45 },
+  silver: { c: [0.060, 0.062, 0.066], m: 1.0, r: 0.52, kind: 2, amp: 0.4 },
+  gold:   { c: [0.110, 0.075, 0.030], m: 1.0, r: 0.54, kind: 3, amp: 0.2 },
+  copper: { c: [0.095, 0.045, 0.025], m: 1.0, r: 0.57, kind: 2, amp: 0.3 },
+  pcb:    { c: [0.008, 0.022, 0.012], m: 0.0, r: 0.70, cc: 0.11, ccr: 0.60, kind: 3, amp: 0.2 },
+  chip:   { c: [0.008, 0.008, 0.009], m: 0.0, r: 0.67, kind: 3, amp: 0.15 },
+  red:    { c: [0.045, 0.006, 0.005], m: 0.0, r: 0.73, cc: 0.05, ccr: 0.65, kind: 3, amp: 0.2 },
+  orange: { c: [0.045, 0.016, 0.004], m: 0.0, r: 0.73, cc: 0.05, ccr: 0.65, kind: 3, amp: 0.2 },
+  yellow: { c: [0.045, 0.032, 0.004], m: 0.0, r: 0.73, cc: 0.05, ccr: 0.65, kind: 3, amp: 0.2 },
+  green:  { c: [0.004, 0.035, 0.010], m: 0.0, r: 0.70, cc: 0.05, ccr: 0.65, kind: 3, amp: 0.2 },
+  wblue:  { c: [0.004, 0.012, 0.045], m: 0.0, r: 0.73, cc: 0.05, ccr: 0.65, kind: 3, amp: 0.2 },
+  cell:   { c: [0.006, 0.012, 0.035], m: 0.0, r: 0.65, cc: 0.13, ccr: 0.56, kind: 3, amp: 0.15 },
+  beige:  { c: [0.040, 0.037, 0.031], m: 0.0, r: 0.93, sheen: 0.6, kind: 4, amp: 0.3 },
+  foam:   { c: [0.016, 0.017, 0.019], m: 0.0, r: 0.97, kind: 4, amp: 0.35 },
+  rubber: { c: [0.008, 0.008, 0.008], m: 0.0, r: 0.91, kind: 3, amp: 0.3 },
+  glass:  { c: [0.55, 0.62, 0.64], m: 0.0, r: 0.1, transmission: 1, ior: 1.5, thickness: 0.006, att: [0.06, 0.09, 0.1], kind: 0, amp: 0.1 },
+  lens:   { c: [0.5, 0.48, 0.58], m: 0.0, r: 0.1, transmission: 1, ior: 1.62, thickness: 0.02, att: [0.05, 0.03, 0.09], irid: 1, kind: 0, amp: 0.05 },
 };
 const MAT_NOISE = `
   varying vec3 vObjP, vObjN;
@@ -604,7 +468,7 @@ function makeMaterial(src) {
     transmission: spec.transmission || 0, ior: spec.ior || 1.5, thickness: spec.thickness || 0,
     attenuationColor: spec.att ? new THREE.Color(...spec.att) : new THREE.Color(1, 1, 1), attenuationDistance: spec.att ? 0.02 : Infinity,
     iridescence: spec.irid || 0, iridescenceIOR: 1.8, iridescenceThicknessRange: [250, 420],
-    envMap: scene.environment, envMapIntensity: spec.m > 0.5 ? 1.0 : 0.55,
+    envMap: scene.environment, envMapIntensity: spec.m > 0.5 ? 0.8 : 0.5,
     side: src.side,
   });
   m.userData.hue = src.color.clone();
@@ -1451,8 +1315,7 @@ $('#tLabels').classList.toggle('on', S.labels);
 toggle('#tSpin', 'spin');
 $('#tCtrl').addEventListener('click', () => { S.ctrlT = S.ctrlT ? 0 : 1; $('#tCtrl').classList.toggle('on', !!S.ctrlT); });
 toggle('#tWire', 'wire');
-toggle('#tGround', 'ground', () => { ground.visible = cloudDeck.visible = S.ground; });
-toggle('#tClouds', 'clouds');
+toggle('#tGround', 'ground', () => { ground.visible = S.ground; });
 $('#tTheme').addEventListener('click', () => {
   const dark = !isDark();
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
@@ -1466,18 +1329,11 @@ function applyTheme() {
   const dark = isDark();
   $('#tTheme').classList.toggle('on', dark);
   const gu = ground.material.uniforms;
-  const du = cloudDeck.material.uniforms;
-  gu.uColor.value.set(dark ? 0x56637c : 0xffffff);              // moonlit in the dark theme
-  du.uColor.value.set(dark ? 0x6c7891 : 0xffffff);
+  gu.uColor.value.set(dark ? 0x465268 : 0xeef0f2);              // moonlit in the dark theme
   gu.uHaze.value.set(dark ? 0x1a2233 : 0xc9d4e2);
-  du.uHaze.value.copy(gu.uHaze.value);
-  gu.uOpacity.value = du.uOpacity.value = 1;
+  renderer.toneMappingExposure = dark ? 0.6 : 0.95;             // less light on the airframe at night
   sky.visible = dark;         // no stars or aurora in a daylight sky
   secFrame.material.color.set(dark ? 0xff5a4e : 0xe0362b);
-  const cu = cloudBanks.material.uniforms;
-  cu.uTop.value.set(dark ? 0xc9d3e2 : 0xffffff);
-  cu.uBottom.value.set(dark ? 0x5d6878 : 0xc3ccd8);
-  cu.uDensity.value = dark ? 0.2 : 0.28;
 }
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
 applyTheme();
@@ -1516,18 +1372,10 @@ function frame() {
 }
 // debug / testing hook: advance the simulation without requestAnimationFrame (hidden tabs)
 window.__drone = {
-  THREE, scene, envScene, camera, controls, renderer, S, tour, parts, byName, cloudBanks, cloudDeck, ground, blur, get flight() { return flight; },
+  THREE, scene, envScene, camera, controls, renderer, S, tour, parts, byName, ground, blur, get flight() { return flight; },
   advance(sec, fps = 30) { for (let t = 0; t < sec; t += 1 / fps) tick(1 / fps); },
   startTour, stopTour, setSection, setShell, select,
 };
-// the banks step aside for exploded views, section cuts and interior close-ups, where they would hide the parts
-function updateClouds(dt, time) {
-  const clear = S.explodeT < 0.02 && S.explode < 0.3 && S.section === 'off' && !(S.focus && S.shell !== 'solid');
-  S.cloudsOp = approach(S.cloudsOp, S.clouds && clear ? 1 : 0, 2.5, dt);
-  cloudBanks.visible = S.cloudsOp > 0.004;
-  cloudBanks.material.uniforms.uAlpha.value = S.cloudsOp;
-  cloudBanks.material.uniforms.uTime.value = time;
-}
 function renderFrame(dt) {
   blur.amount = approach(blur.amount, smooth(0.02, 0.6, Math.max(S.explode, S.explodeT)), 3, dt);
   renderer.setRenderTarget(null);
@@ -1538,8 +1386,9 @@ function renderFrame(dt) {
 function tick(dt) {
   simTime += dt;
   const time = simTime;
-  aurora.material.uniforms.uTime.value = ground.material.uniforms.uTime.value = cloudDeck.material.uniforms.uTime.value = time;
-  updateClouds(dt, time);
+  aurora.material.uniforms.uTime.value = time;
+  const ready = ground.material.uniforms.uReady.value;
+  groundReady.forEach((r, i) => ready.setComponent(i, approach(ready.getComponent(i), r, 4, dt)));
   updateTour(dt);
   updateFlight(dt);
   if (manualSweep) {
@@ -1569,7 +1418,7 @@ function tick(dt) {
   if (statT > 0.5 && parts.length) {
     statT = 0;
     const i = renderer.info.render;
-    $('#stats').innerHTML = `${(totalTris / 1000).toFixed(1)}k tris · ${parts.length} parts<br>${interiorFill ? `interior ${Math.round(interiorFill * 100)} % filled<br>` : ''}${i.calls} draw calls · ${fps.toFixed(0)} fps<br>${lod === "hd" ? "HD" : "Lite"} model · ${(glbBytes / 1024).toFixed(0)} KB ${window.DRONE_EMBED ? "embedded" : "Draco"}<br>Ground: contains modified Copernicus Sentinel data 2023`;
+    $('#stats').innerHTML = `${(totalTris / 1000).toFixed(1)}k tris · ${parts.length} parts<br>${interiorFill ? `interior ${Math.round(interiorFill * 100)} % filled<br>` : ''}${i.calls} draw calls · ${fps.toFixed(0)} fps<br>${lod === "hd" ? "HD" : "Lite"} model · ${(glbBytes / 1024).toFixed(0)} KB ${window.DRONE_EMBED ? "embedded" : "Draco"}<br>Ground photos © Norwegian Polar Institute (npolar.no), CC BY 4.0`;
   }
 }
 $('#tHD').addEventListener('click', () => loadModel(lod === 'hd' ? 'lite' : 'hd'));
