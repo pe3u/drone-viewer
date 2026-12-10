@@ -48,4 +48,38 @@ window.cut = async ({ url, x, y, size, out, name, quality = 0.82 }) => {
   log(t);
   return t;
 };
+
+// Norwegian Polar Institute orthophotos of Svalbard, 2008-2012 (tiles, UTM 33N, up to 0.17 m/px)
+const NP = 'https://geodata.npolar.no/arcgis/rest/services/Basisdata/NP_Ortofoto_Svalbard_Historisk_2008_2012_WMTS_25833/MapServer/tile';
+// square of 'metres' centred on easting x, northing y, drawn out x out pixels from the next finer tile level
+window.mosaic = async ({ x, y, metres, out, level, base = NP }) => {
+  const R0 = 21674.7100160867, want = metres / out;
+  const z = level ?? Math.min(17, Math.ceil(Math.log2(R0 / want) - 0.15)), r = R0 / 2 ** z, T = 256 * r;
+  const X0 = x - metres / 2, Y0 = y + metres / 2, k = out / metres;
+  const c = document.createElement('canvas'); c.width = c.height = out;
+  const g = c.getContext('2d'); g.imageSmoothingQuality = 'high';
+  const jobs = [];
+  for (let row = Math.floor((9998100 - Y0) / T); row <= Math.floor((9998100 - Y0 + metres) / T); row++)
+    for (let col = Math.floor((X0 + 5120900) / T); col <= Math.floor((X0 + metres + 5120900) / T); col++) jobs.push([row, col]);
+  const total = jobs.length; let miss = 0;
+  await Promise.all(Array.from({ length: 12 }, async () => {
+    for (let j; (j = jobs.pop());) {
+      const [row, col] = j;
+      let im = null;
+      for (let t = 0; t < 3 && !im; t++) im = await fetch(base + '/' + z + '/' + row + '/' + col).then((q) => (q.ok ? q.blob().then(createImageBitmap) : null)).catch(() => null);
+      if (!im) { miss++; continue; }
+      const px = (col * T - 5120900 - X0) * k, py = (Y0 - 9998100 + row * T) * k;
+      const x1 = Math.round(px), y1 = Math.round(py), x2 = Math.round(px + T * k), y2 = Math.round(py + T * k);
+      g.drawImage(im, x1, y1, x2 - x1, y2 - y1);
+    }
+  }));
+  document.querySelectorAll('canvas').forEach((e) => e.remove());
+  document.body.appendChild(c);
+  self.last = c;
+  return { z, total, miss };
+};
+window.save = async (c, name, quality) => {
+  const blob = await new Promise((r) => c.toBlob(r, 'image/webp', quality));
+  return (await fetch('/save?name=' + name, { method: 'POST', body: blob })).text();
+};
 </script>

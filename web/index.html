@@ -126,6 +126,8 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
 #tour .steps i { flex: 1; height: 3px; border-radius: 3px; background: var(--line-strong); position: relative; overflow: hidden; cursor: pointer; }
 #tour .steps i b { position: absolute; inset: 0; width: 0; background: var(--accent); }
 #tour .nav { display: flex; gap: 2px; }
+.credit { margin: 12px 0 0; font-size: 11px; line-height: 1.4; color: var(--ink-3); }
+.credit a { color: inherit; }
 #stats { right: calc(16px + env(safe-area-inset-right, 0px)); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); padding: 8px 10px; font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; font-size: 11px; color: var(--ink-3); line-height: 1.5; pointer-events: auto; }
 #tip { position: fixed; padding: 4px 8px; border-radius: 6px; background: var(--ink); color: var(--bg-1); font-size: 12px; font-weight: 600; pointer-events: none; opacity: 0; transition: opacity .12s; white-space: nowrap; z-index: 10; }
 #loader { position: fixed; inset: 0; display: grid; place-items: center; z-index: 20; background: inherit; transition: opacity .5s; }
@@ -221,10 +223,10 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
     <button id="tCtrl">Control check</button>
     <button id="tWire">Wireframe</button>
     <button id="tGround" class="on">Ground</button>
-    <button id="tClouds" class="on">Clouds</button>
     <button id="tTheme">Dark</button>
     <button id="tHD">HD detail</button>
   </div>
+  <p class="credit">Ground photos © <a href="https://www.npolar.no/" target="_blank" rel="noopener">Norwegian Polar Institute</a>, <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>, cropped and recompressed</p>
 </aside>
 
 <section id="quick" class="panel" aria-label="Exploded view and camera">
